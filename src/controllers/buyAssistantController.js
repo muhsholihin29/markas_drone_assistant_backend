@@ -63,10 +63,10 @@ const createBuyAssistant = async function (req, res) {
         const notes = req.body.notes || null;
         const author_id = req.body.author_id || null;
 
-        // A. INSERT ke market_items (tabel induk)
+        // A. INSERT ke market_items (tabel induk) — item manual tidak perlu antre detail worker
         const marketItemRes = await client.query(
-            'INSERT INTO market_items (item_type, source_platform, link, price, status, title, description, author_id) ' +
-            'VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id',
+            "INSERT INTO market_items (item_type, source_platform, link, price, status, detail_status, title, description, author_id) " +
+            "VALUES ($1, $2, $3, $4, $5, 'completed', $6, $7, $8) RETURNING id",
             [type, source_platform, link, price, status, title, description, author_id]
         );
 
@@ -529,7 +529,7 @@ const BUY_ASSISTANT_BASE_QUERY = `
         mi.link,
         mi.price::float,
         mi.status,
-        COALESCE(mi.detail_status, 'completed') AS detail_status,
+        CASE WHEN mi.source_platform = 'Facebook Marketplace' THEN COALESCE(mi.detail_status, 'completed') ELSE 'completed' END AS detail_status,
         mi.title,
         mi.description,
         mi.created_at,
@@ -582,7 +582,7 @@ const BUY_ASSISTANT_BASE_QUERY = `
         mi.link,
         mi.price::float,
         mi.status,
-        COALESCE(mi.detail_status, 'completed') AS detail_status,
+        CASE WHEN mi.source_platform = 'Facebook Marketplace' THEN COALESCE(mi.detail_status, 'completed') ELSE 'completed' END AS detail_status,
         mi.title,
         mi.description,
         mi.created_at,
@@ -1690,6 +1690,14 @@ const deleteAIFeedback = async function (req, res) {
  */
 const getHunterContext = async function (req, res) {
     try {
+        // Normalize legacy non-Marketplace rows so FB Group / manual entries never inflate Antre Cek Detail
+        await db.query(`
+            UPDATE market_items
+            SET detail_status = 'completed'
+            WHERE detail_status = 'pending'
+              AND source_platform IS DISTINCT FROM 'Facebook Marketplace'
+        `);
+
         const [walletRes, pendingDetailRes, blockedRes, fbRes] = await Promise.all([
             db.query(`
                 SELECT
@@ -1707,7 +1715,9 @@ const getHunterContext = async function (req, res) {
             db.query(`
                 SELECT COUNT(id)::int AS cnt
                 FROM market_items
-                WHERE detail_status = 'pending' AND status IN ('Active', 'Watchlist')
+                WHERE detail_status = 'pending'
+                  AND source_platform = 'Facebook Marketplace'
+                  AND status IN ('Active', 'Watchlist')
             `),
             db.query(`SELECT COUNT(id)::int AS cnt FROM blocked_users WHERE is_active = true`),
             db.query(`SELECT COUNT(id)::int AS cnt FROM ai_classification_feedback WHERE is_active = true`)
