@@ -28,6 +28,9 @@ router.delete('/:id', buyAssistantController.deleteBuyAssistant);
 // Query params opsional: ?status=Pending&type=Drone
 router.get('/recommendations', buyAssistantController.getRecommendations);
 
+// GET /api/v1/buy-assistant/context — Ringkasan kas likuid, antrean detail, blacklist & AI rules
+router.get('/context', buyAssistantController.getHunterContext);
+
 // POST /api/v1/buy-assistant/block-user — Blokir user/penjual
 router.post('/block-user', buyAssistantController.blockUser);
 
@@ -48,6 +51,9 @@ router.delete('/ai-feedbacks/:feedbackId', buyAssistantController.deleteAIFeedba
 
 // POST /api/v1/buy-assistant/:id/feedback — Kirim koreksi eksplisit evaluasi AI (Model/Sub-Model/Fair Price/Alasan)
 router.post('/:id/feedback', buyAssistantController.submitAIFeedback);
+
+// POST /api/v1/buy-assistant/:id/execute-purchase — 1-Click Akuisisi Prospek -> Stok Gudang + Transaksi PURCHASE
+router.post('/:id/execute-purchase', buyAssistantController.executePurchaseFromProspect);
 
 // GET /api/v1/buy-assistant/:id — Detail item Buy Assistant
 router.get('/:id', buyAssistantController.getBuyAssistantDetail);
