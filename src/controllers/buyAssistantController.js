@@ -2010,6 +2010,270 @@ const executePurchaseFromProspect = async function (req, res) {
     }
 };
 
+function _dedupNormalizeText(title, description) {
+    const tStr = String(title || '').trim();
+    let dStr = String(description || '').trim();
+    if (dStr) {
+        dStr = dStr.split(/\n\s*(?:Semua\s+tanggapan:|All\s+reactions:|Lihat\s+(?:komentar|\d+\s+balasan)|Komentari(?:\s+sebagai)?\b|Tulis\s+komentar\b)/i)[0];
+    }
+    let combined = `${tStr} ${dStr}`.trim();
+    if (!combined) return '';
+    combined = combined.replace(/https?:\/\/\S+/gi, ' ');
+    combined = combined.replace(/\b(?:baru\s+terdaftar|newly\s+listed|lihat\s+selengkapnya|see\s+more|di\s*tawarkan\s+oleh|stok\s+ada|in\s+stock|bagikan\s+postingan|membagikan\s+postingan|sangat\s+responsif|ikuti|follow)\b/gi, ' ');
+    combined = combined.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+    return combined;
+}
+
+function _dedupExtractCcSig(text) {
+    if (!text) return '';
+    const lower = String(text).toLowerCase().replace(/https?:\/\/\S+/gi, ' ');
+    const multiMatch = lower.match(/\bcc\s*[:=\-]?\s*(\d{1,3})\s*[\-/,&\s]+\s*(\d{1,3})(?:\s*[\-/,&\s]+\s*(\d{1,3}))?(?:\s*[\-/,&\s]+\s*(\d{1,3}))?\b/i);
+    if (multiMatch) {
+        const nums = multiMatch.slice(1).filter(Boolean).map(Number).filter(n => n <= 500);
+        if (nums.length >= 2) {
+            return nums.sort((a, b) => a - b).join('-');
+        }
+    }
+    const singleRegex = /\b(?:cc|cycle\s*count|cycles?)\s*(?:bat(?:erai|re|rai|t)?)?\s*[:=\-]?\s*(\d{1,3})\b/gi;
+    const singles = [];
+    let m;
+    while ((m = singleRegex.exec(lower)) !== null) {
+        const val = Number(m[1]);
+        if (!Number.isNaN(val) && val <= 500) singles.push(val);
+    }
+    return singles.length > 0 ? singles.sort((a, b) => a - b).join('-') : '';
+}
+
+function _dedupComputeSim(normA, normB) {
+    if (!normA || !normB) return 0;
+    if (normA === normB) return 1;
+
+    const lenRatio = Math.min(normA.length, normB.length) / Math.max(normA.length, normB.length);
+    const setA = new Set(normA.split(' ').filter(Boolean));
+    const setB = new Set(normB.split(' ').filter(Boolean));
+    if (setA.size === 0 || setB.size === 0) return 0;
+
+    let inter = 0;
+    for (const w of setA) {
+        if (setB.has(w)) inter++;
+    }
+    const union = setA.size + setB.size - inter;
+    const jaccard = union > 0 ? inter / union : 0;
+
+    if (lenRatio >= 0.55) {
+        const containment = inter / Math.min(setA.size, setB.size);
+        return Math.max(jaccard, jaccard * 0.55 + containment * 0.45);
+    }
+    return jaccard;
+}
+
+function _dedupNormalizeSeller(row) {
+    const genericIds = new Set(['', 'none', 'null', 'unknown', 'user', 'profile', 'profile_php', 'facebook_user', 'pengguna_facebook', 'fb_user', 'marketplace_user']);
+    const genericNames = new Set(['', 'none', 'null', 'unknown', 'facebook user', 'pengguna facebook', 'detail penjual', 'seller details', 'informasi penjual', 'anonymous']);
+
+    let aid = row.author_id ? String(row.author_id).trim().toLowerCase() : '';
+    if (aid.startsWith('fb_')) {
+        const slug = aid.slice(3).replace(/[^a-z0-9]+/g, ' ').trim();
+        if (slug.length < 5 || genericNames.has(slug)) aid = '';
+    } else if (genericIds.has(aid) || aid.length < 3) {
+        aid = '';
+    }
+
+    let sname = row.author_name || row.seller_reputation || '';
+    sname = String(sname).toLowerCase().replace(/\([^)]*bergabung[^)]*\)/gi, ' ').replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+    if (sname.length < 5 || genericNames.has(sname)) sname = '';
+
+    return { aid: aid || null, sname: sname || null };
+}
+
+function _dedupPricesCompatible(p1, p2, strictClose) {
+    const v1 = parseFloat(p1) || 0;
+    const v2 = parseFloat(p2) || 0;
+    if (v1 < 100000 || v2 < 100000) return true;
+    const diff = Math.abs(v1 - v2);
+    if (strictClose) return diff <= 100000;
+    return diff <= Math.max(200000, Math.min(v1, v2) * 0.08);
+}
+
+function _dedupScoreMaster(row) {
+    const statusMap = { Bought: 5, Sold: 4, Watchlist: 4, Active: 2, Skipped: 0, Expired: 0 };
+    const statusRank = statusMap[row.status] ?? 1;
+    const detailDone = (row.detail_status || 'completed') === 'completed' ? 1 : 0;
+    const hasPrice = (parseFloat(row.price) || 0) >= 100000 ? 1 : 0;
+    const hasVariant = (row.sub_model_id || row.accessory_id || row.drone_model_id) ? 1 : 0;
+    const imgCount = Array.isArray(row.image_urls) ? Math.min(row.image_urls.length, 5) : 0;
+    const descScore = Math.min(String(row.description || '').length, 800) / 80;
+    const isMpDone = String(row.source_platform || '').toLowerCase().includes('marketplace') && detailDone ? 1 : 0;
+    return statusRank * 100000 + detailDone * 10000 + hasPrice * 1000 + hasVariant * 100 + imgCount * 10 + Math.floor(descScore) + isMpDone * 0.5;
+}
+
+function _isDuplicatePair(a, b) {
+    if (!a || !b || a.id === b.id) return null;
+    if (a.status === 'Bought' && b.status === 'Bought') return null;
+
+    if (a.created_at && b.created_at) {
+        const diffDays = Math.abs(new Date(a.created_at) - new Date(b.created_at)) / (1000 * 60 * 60 * 24);
+        if (diffDays > 21) return null;
+    }
+
+    if (a._ccSig && b._ccSig && a._ccSig !== b._ccSig) {
+        return null;
+    }
+
+    if (a._normFull.length >= 50 && b._normFull.length >= 50 && _dedupPricesCompatible(a.price, b.price, false)) {
+        const sim = _dedupComputeSim(a._normFull, b._normFull);
+        if (sim >= 0.85) {
+            return `konten mirip ${(sim * 100).toFixed(0)}%`;
+        }
+    }
+
+    const sameSeller = Boolean(
+        (a._seller.aid && b._seller.aid && a._seller.aid === b._seller.aid) ||
+        (a._seller.sname && b._seller.sname && a._seller.sname === b._seller.sname)
+    );
+    if (sameSeller && _dedupPricesCompatible(a.price, b.price, true)) {
+        if (a.type === b.type) {
+            if (a.type === 'Drone' && a.sub_model_id && b.sub_model_id && Number(a.sub_model_id) === Number(b.sub_model_id)) {
+                return 'seller & sub-model sama';
+            }
+            if (a.type === 'Drone' && !a.sub_model_id && !b.sub_model_id && a.drone_model_id && b.drone_model_id && Number(a.drone_model_id) === Number(b.drone_model_id)) {
+                return 'seller & model sama';
+            }
+            if (a.type === 'Accessory' && a.accessory_id && b.accessory_id && Number(a.accessory_id) === Number(b.accessory_id)) {
+                return 'seller & aksesoris sama';
+            }
+        }
+        if (a._normTitle.length >= 8 && b._normTitle.length >= 8) {
+            const titleSim = _dedupComputeSim(a._normTitle, b._normTitle);
+            if (titleSim >= 0.78) {
+                return `seller & judul mirip ${(titleSim * 100).toFixed(0)}%`;
+            }
+        }
+    }
+
+    return null;
+}
+
+/**
+ * POST /api/v1/buy-assistant/deduplicate
+ * Menggabungkan listing ganda lintas FB Group & Marketplace menjadi 1 Master terbaik + soft-skip kloningan.
+ */
+const deduplicateListings = async function (req, res) {
+    const client = await db.pool.connect();
+    try {
+        const query = `
+            SELECT * FROM (${BUY_ASSISTANT_BASE_QUERY}) AS combined
+            WHERE status IN ('Active', 'Watchlist', 'Bought')
+            ORDER BY created_at DESC
+            LIMIT 600
+        `;
+        const result = await client.query(query);
+        const rawRows = result.rows.map(formatBuyAssistantRow);
+
+        if (rawRows.length < 2) {
+            return res.status(200).json({
+                message: 'Tidak ada duplikat ditemukan.',
+                merged_groups: 0,
+                skipped_duplicates: 0
+            });
+        }
+
+        const prepared = rawRows.map(r => ({
+            ...r,
+            _normFull: _dedupNormalizeText(r.title, r.description),
+            _normTitle: _dedupNormalizeText(r.title, ''),
+            _ccSig: _dedupExtractCcSig(`${r.title || ''}\n${r.description || ''}`),
+            _seller: _dedupNormalizeSeller(r),
+            _masterScore: _dedupScoreMaster(r)
+        }));
+
+        // Sort best-quality Masters first so every cluster anchor is the highest-quality card
+        prepared.sort((a, b) => b._masterScore - a._masterScore || b.id - a.id);
+
+        const assignedLoserIds = new Set();
+        const mergePlans = []; // { winner, losers: [{ item, reason }] }
+
+        for (let i = 0; i < prepared.length; i++) {
+            const master = prepared[i];
+            if (assignedLoserIds.has(master.id)) continue;
+
+            const losers = [];
+            for (let j = i + 1; j < prepared.length; j++) {
+                const cand = prepared[j];
+                if (assignedLoserIds.has(cand.id) || cand.status === 'Bought') continue;
+                const reason = _isDuplicatePair(master, cand);
+                if (reason) {
+                    assignedLoserIds.add(cand.id);
+                    losers.push({ item: cand, reason });
+                }
+            }
+            if (losers.length > 0) {
+                mergePlans.push({ winner: master, losers });
+            }
+        }
+
+        if (mergePlans.length === 0) {
+            return res.status(200).json({
+                message: 'Semua listing sudah bersih, tidak ditemukan listing ganda.',
+                merged_groups: 0,
+                skipped_duplicates: 0
+            });
+        }
+
+        await client.query('BEGIN');
+
+        let totalSkipped = 0;
+        for (const plan of mergePlans) {
+            const winner = plan.winner;
+            const loserIds = plan.losers.map(l => l.item.id);
+
+            // Backfill author_id / description onto winner from clones if winner lacks them
+            const donorAuthor = plan.losers.map(l => l.item.author_id).find(Boolean) || null;
+            const donorDesc = plan.losers
+                .map(l => l.item.description)
+                .filter(d => d && String(d).trim().length >= 20)
+                .sort((x, y) => String(y).length - String(x).length)[0] || null;
+
+            await client.query(
+                `UPDATE market_items
+                 SET author_id = COALESCE(author_id, $1),
+                     description = CASE
+                         WHEN description IS NULL OR LENGTH(TRIM(description)) < 15 THEN COALESCE($2, description)
+                         ELSE description
+                     END,
+                     updated_at = NOW()
+                 WHERE id = $3`,
+                [donorAuthor, donorDesc, winner.id]
+            );
+
+            await client.query(
+                `UPDATE market_items
+                 SET status = 'Skipped',
+                     detail_status = CASE WHEN detail_status = 'pending' THEN 'skipped' ELSE detail_status END,
+                     updated_at = NOW()
+                 WHERE id = ANY($1::int[])
+                   AND status != 'Bought'`,
+                [loserIds]
+            );
+            totalSkipped += loserIds.length;
+        }
+
+        await client.query('COMMIT');
+
+        res.status(200).json({
+            message: `Berhasil merapikan ${totalSkipped} listing ganda dari ${mergePlans.length} grup duplikat.`,
+            merged_groups: mergePlans.length,
+            skipped_duplicates: totalSkipped
+        });
+    } catch (err) {
+        await client.query('ROLLBACK').catch(() => {});
+        console.error('Deduplicate Listings Error:', err);
+        res.status(500).json({ error: err.message });
+    } finally {
+        client.release();
+    }
+};
+
 module.exports = {
     createBuyAssistant: createBuyAssistant,
     getRecommendations: getRecommendations,
@@ -2023,5 +2287,6 @@ module.exports = {
     submitAIFeedback: submitAIFeedback,
     getAIFeedbacks: getAIFeedbacks,
     deleteAIFeedback: deleteAIFeedback,
-    executePurchaseFromProspect: executePurchaseFromProspect
+    executePurchaseFromProspect: executePurchaseFromProspect,
+    deduplicateListings: deduplicateListings
 };

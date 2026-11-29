@@ -31,6 +31,9 @@ router.get('/recommendations', buyAssistantController.getRecommendations);
 // GET /api/v1/buy-assistant/context — Ringkasan kas likuid, antrean detail, blacklist & AI rules
 router.get('/context', buyAssistantController.getHunterContext);
 
+// POST /api/v1/buy-assistant/deduplicate — Gabungkan & Skip listing ganda lama di database
+router.post('/deduplicate', buyAssistantController.deduplicateListings);
+
 // POST /api/v1/buy-assistant/block-user — Blokir user/penjual
 router.post('/block-user', buyAssistantController.blockUser);
 
