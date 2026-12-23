@@ -255,6 +255,34 @@ test('alur Combo pada PostgreSQL lokal terisolasi', { skip: process.env.COMBO_PG
         })).status,201);
         assert.equal((await call('POST','/transactions/' + line.transaction_id + '/receive-stock',{})).status,409);
         assert.equal((await db.query('SELECT status FROM drones WHERE id=$1',[undeliveredUnit.id])).rows[0].status,'Returned');
+        // Old Flutter builds sent the body cost minus the accessories entered on Edit.
+        const legacyEdit = new FormData();
+        for (const [key, value] of Object.entries({
+            type:'Drone',model_id:'1',status:'Ready',condition:'Bekas',purchase_price:'8054000.0',
+            est_sell_price:'8400000.0',notes:'Edit bundling stok',
+            bundle_items:JSON.stringify([
+                {acc_model_id:1,purchase_price:900000,notes:'Baterai pertama'},
+                {acc_model_id:1,purchase_price:900000,notes:'Baterai kedua'},
+                {acc_model_id:1,purchase_price:450000,notes:'Hub'}
+            ])
+        })) legacyEdit.set(key,value);
+        const { rows: [editUnit] } = await db.query(
+            "INSERT INTO drones (model_id,status,purchase_price) VALUES (1,'Ready',10304000) RETURNING id");
+        await db.query(
+            "INSERT INTO stock_acquisitions (drone_id,original_cost_rp,cost_source,received_at) VALUES ($1,10304000,'MANUAL',now())",
+            [editUnit.id]);
+        const savedLegacyEdit = await fetch(base + '/inventory/stocks/' + editUnit.id,{method:'PUT',body:legacyEdit});
+        assert.equal(savedLegacyEdit.status,200,await savedLegacyEdit.text());
+        const { rows: [costAfterEdit] } = await db.query(
+            `SELECT d.purchase_price AS body_cost, a.original_cost_rp,
+                    sum(accessory.purchase_price) AS accessory_cost, count(*)::int AS accessory_count
+             FROM drones d JOIN stock_acquisitions a ON a.drone_id=d.id
+             JOIN accessory_items accessory ON accessory.drone_id=d.id WHERE d.id=$1
+             GROUP BY d.purchase_price, a.original_cost_rp`, [editUnit.id]);
+        assert.deepEqual(costAfterEdit,{body_cost:10304000,original_cost_rp:10304000,accessory_cost:2250000,accessory_count:3});
+        const accessoryNotes = await db.query('SELECT notes FROM accessory_items WHERE drone_id=$1 ORDER BY id',[editUnit.id]);
+        assert.deepEqual(accessoryNotes.rows.map(row => row.notes),['Baterai pertama','Baterai kedua','Hub']);
+
 
 
 

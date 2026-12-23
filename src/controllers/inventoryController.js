@@ -405,7 +405,10 @@ const updateStock = async (req, res) => {
         if (['Reserved','Inbound'].includes(existing.status)) throw combo.conflict('Stok dipesan atau belum diterima');
         if (!['Ready', 'Repair', existing.status].includes(status) || (existing.status === 'Returned' && status !== 'Returned')) throw combo.conflict('Gunakan transaksi untuk mengubah status stok');
         if (existing.status === 'Sold' && status !== 'Sold') throw combo.conflict('Gunakan refund untuk mengembalikan stok terjual');
-        if (existing.acquisition_id && purchase_price != null && Number(purchase_price) !== Number(existing.purchase_price)) {
+        // Older Flutter builds can send a residual cost after editing the bundle.
+        // Only the separate cost-adjustment flow changes the recorded drone cost.
+        if (type === 'Accessory' && existing.acquisition_id && purchase_price != null &&
+            Number(purchase_price) !== Number(existing.purchase_price)) {
             throw combo.conflict('Gunakan koreksi modal untuk mengubah modal unit');
         }
 
@@ -415,7 +418,7 @@ const updateStock = async (req, res) => {
         UPDATE drones
         SET model_id = $1, sub_model_id = $2, serial_number = $3, status = $4, condition = $5, condition_score = $6, notes = $7, est_sell_price = $8, purchase_price = $9, purchase_date = $10
         WHERE id = $11
-      `, [model_id, sub_model_id || null, serial_number, status, condition, condition_score, notes, est_sell_price, purchase_price, trxDate, id]);
+      `, [model_id, sub_model_id || null, serial_number, status, condition, condition_score, notes, est_sell_price, existing.purchase_price, trxDate, id]);
 
             // --- LOGIC BUNDLE ITEMS (HANYA UNTUK DRONE) ---
             const bundles = bundle_items == null ? null : JSON.parse(bundle_items); // Parse JSON String
@@ -470,7 +473,7 @@ const updateStock = async (req, res) => {
                              (serial_number, status, condition, condition_score, notes, est_sell_price, purchase_price,
                               drone_id, accessory_id, purchase_date)
                              VALUES ($1,'Ready',$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`,
-                            [item.serial_number, item.condition || condition, item.score ?? null, item.note,
+                            [item.serial_number, item.condition || condition, item.score ?? null, item.notes ?? item.note,
                                 item.est_sell_price, combo.rupiah(item.purchase_price ?? 0), id, item.acc_model_id, trxDate]);
                         await client.query(
                             `INSERT INTO stock_acquisitions (accessory_item_id, original_cost_rp, cost_source, received_at)
@@ -486,7 +489,8 @@ const updateStock = async (req, res) => {
         UPDATE accessory_items 
         SET accessory_id = $1, serial_number = $2, status = $3, condition = $4, condition_score = $5, notes = $6, est_sell_price = $7, purchase_price = $8, purchase_date = $9
         WHERE id = $10
-      `, [model_id, serial_number, status, condition, condition_score, notes, est_sell_price, purchase_price, trxDate, id]);
+      `, [model_id, serial_number, status, condition, condition_score, notes, est_sell_price,
+                purchase_price ?? existing.purchase_price, trxDate, id]);
         }
 
         // D. HANDLE IMAGE UPDATE
