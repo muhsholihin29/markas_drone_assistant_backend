@@ -1,112 +1,59 @@
 const db = require('../config/db');
+const combo = require('../services/comboStock');
 
 // POST /transactions/sale
 const createSale = async (req, res) => {
-    const { date, total_price, notes, items, platform, status } = req.body;
+    const { date, total_price, notes, items, platform, status = 'SUCCESS' } = req.body;
     const client = await db.pool.connect();
-
     try {
-        // 1. Mulai Transaksi Database
         await client.query('BEGIN');
-
-        let totalCogs = 0;
-        const processedItems = [];
-
-        // 2. Looping setiap barang yang dibeli (Induk + Aksesoris)
-        for (const item of items) {
-            const { item_id, item_type, price } = item;
-            let queryText = '';
-
-            // A. Query untuk menarik Modal Asli (HPP) sekaligus mengecek status Ready
-            // Kita tambahkan "FOR UPDATE" agar baris ini dikunci sementara (mencegah barang dibeli 2 kasir bersamaan)
-            if (item_type === 'Drone') {
-                queryText = `
-          SELECT 
-
-            purchase_price
-          FROM drones 
-          WHERE id = $1 AND status = 'Ready' 
-          FOR UPDATE;
-        `;
-            } else if (item_type === 'Accessory') {
-                queryText = `
-          SELECT 
-            purchase_price
-          FROM accessory_items 
-          WHERE id = $1 AND status = 'Ready' 
-          FOR UPDATE;
-        `;
-            } else {
-                throw new Error(`Tipe item tidak valid: ${item_type}`);
-            }
-
-            const itemRes = await client.query(queryText, [item_id]);
-
-            // Validasi: Jika barang tidak ada atau sudah laku
-            if (itemRes.rowCount === 0) {
-                throw new Error(`${item_type} dengan ID ${item_id} tidak ditemukan atau statusnya sudah tidak Ready.`);
-            }
-
-            // B. Hitung Modal (HPP) Final untuk item ini
-            const row = itemRes.rows[0];
-            const baseModal = parseFloat(row.purchase_price) || 0;
-
-            const finalCogs = baseModal;
-            totalCogs += finalCogs; // Tambahkan ke keranjang HPP Induk
-
-            // C. Simpan ke array sementara untuk di-insert ke transaction_items nanti
-            processedItems.push({
-                item_id,
-                item_type,
-                price: parseFloat(price) || 0, // Harga jual (0 untuk aksesoris, full untuk drone)
-                cogs: finalCogs // Modal asli per item
-            });
-
-            // D. Update status barang di gudang menjadi 'Sold'
-            const tableName = item_type === 'Drone' ? 'drones' : 'accessory_items';
-            await client.query(`UPDATE ${tableName} SET status = 'Sold' WHERE id = $1`, [item_id]);
+        await combo.lockInventory(client);
+        if (!['PROCESS', 'SUCCESS'].includes(status)) throw combo.conflict('Status penjualan tidak valid');
+        const cached = await combo.getCommand(client, 'SALE', req.body.request_id, req.body);
+        if (cached) {
+            await client.query('COMMIT');
+            return res.status(201).json(cached);
         }
-
-        // 3. Buat Record Transaksi Induk (The Snapshot)
-        const trxDate = date ? date : new Date();
-        const trxStatus = status || 'SUCCESS';
-        const insertTrxQuery = `
-      INSERT INTO transactions (type, date, total_amount, total_cogs, notes, platform, status)
-      VALUES ('SALE', $1, $2, $3, $4, $5, $6)
-      RETURNING id;
-    `;
-        const trxRes = await client.query(insertTrxQuery, [trxDate, total_price, totalCogs, notes, platform, trxStatus]);
-        const transactionId = trxRes.rows[0].id;
-
-        // 4. Masukkan Detail Transaksi (transaction_items)
-        for (const pItem of processedItems) {
-            await client.query(`
-        INSERT INTO transaction_items (transaction_id, item_type, item_id, price, cogs)
-        VALUES ($1, $2, $3, $4, $5)
-      `, [transactionId, pItem.item_type, pItem.item_id, pItem.price, pItem.cogs]);
+        const total = combo.rupiah(total_price, 'Total penjualan');
+        const lines = await combo.checkSaleItems(client, items, { statuses: ['Ready'] });
+        if (lines.reduce((sum, line) => sum + line.price, 0) !== total) {
+            throw combo.conflict('Total harga detail tidak sama dengan total penjualan');
         }
-
-        // 5. Commit Transaksi (Simpan Permanen)
+        const { rows: [sale] } = await client.query(
+            `INSERT INTO transactions (type, date, total_amount, total_cogs, notes, platform, status)
+             VALUES ('SALE',$1,$2,0,$3,$4,$5) RETURNING id`,
+            [date || new Date(), total, notes, platform, status]
+        );
+        for (const line of lines) {
+            await client.query(
+                `INSERT INTO transaction_items
+                 (transaction_id, item_type, item_id, price, stock_acquisition_id, package_drone_id)
+                 VALUES ($1,$2,$3,$4,$5,$6)`,
+                [sale.id, line.type, line.itemId, line.price, line.stock.acquisition_id, line.packageDroneId]
+            );
+            if (status === 'PROCESS') {
+                await client.query('INSERT INTO stock_reservations (sale_transaction_id, acquisition_id) VALUES ($1,$2)',
+                    [sale.id, line.stock.acquisition_id]);
+                await client.query(`UPDATE ${combo.stockTable(line.type)} SET status = 'Reserved' WHERE id = $1`,
+                    [line.itemId]);
+            }
+        }
+        const result = status === 'SUCCESS' ? await combo.completeSale(client, sale.id, lines) : null;
+        const response = {
+            message: status === 'PROCESS' ? 'Stok dipesan' : 'Penjualan berhasil dicatat',
+            transaction_id: sale.id, total_amount: total, total_cogs: result?.cogs ?? null,
+            net_profit: result?.known ? total - result.cogs : null
+        };
+        await combo.saveCommand(client, 'SALE', req.body.request_id, req.body, response);
         await client.query('COMMIT');
-
-        res.status(201).json({
-            message: "Penjualan berhasil dicatat",
-            transaction_id: transactionId,
-            total_amount: total_price,
-            total_cogs: totalCogs,
-            net_profit: parseFloat(total_price) - totalCogs
-        });
-
+        res.status(201).json(response);
     } catch (err) {
-        // Jika ada 1 saja yang gagal (misal baterai ternyata sudah laku), batalkan SEMUA proses
         await client.query('ROLLBACK');
-        console.error("Create Sale Error:", err);
-        res.status(400).json({ error: err.message });
+        res.status(err.statusCode || 500).json({ error: err.message });
     } finally {
         client.release();
     }
 };
-
 
 // GET /api/v1/transactions
 const getTransactions = async (req, res) => {
@@ -132,7 +79,7 @@ const getTransactions = async (req, res) => {
                 ) as title,
                 t.date::text,
                 t.total_amount::float as amount,
-                (t.total_amount - t.total_cogs)::float as profit,
+                CASE WHEN t.type = 'SALE' AND (t.status <> 'SUCCESS' OR EXISTS (SELECT 1 FROM transaction_items line WHERE line.transaction_id = t.id AND line.cogs_status = 'UNKNOWN')) THEN NULL ELSE (t.total_amount - t.total_cogs)::float END as profit,
                 t.notes,
                 t.platform,
                 t.type,
@@ -232,64 +179,87 @@ const getTransactions = async (req, res) => {
 
 // PATCH /api/v1/transactions/:id/status
 const updateTransactionStatus = async (req, res) => {
-    const { id } = req.params;
-    const { status } = req.body;
     const client = await db.pool.connect();
-
-    const allowedStatuses = ['SUCCESS', 'PROCESS', 'RETURN'];
-    if (!allowedStatuses.includes(status)) {
-        return res.status(400).json({ message: "Status tidak valid. Harus berupa SUCCESS, PROCESS, atau RETURN" });
-    }
-
     try {
         await client.query('BEGIN');
-
-        // 1. Cek transaksi saat ini
-        const trxQuery = await client.query('SELECT status, type FROM transactions WHERE id = $1', [id]);
-        if (trxQuery.rowCount === 0) {
-            await client.query('ROLLBACK');
-            return res.status(404).json({ message: "Transaksi tidak ditemukan" });
+        await combo.lockInventory(client);
+        const { status } = req.body;
+        const transactionId = combo.id(req.params.id);
+        const { rows: [transaction] } = await client.query(
+            'SELECT type, status FROM transactions WHERE id = $1 FOR UPDATE', [transactionId]);
+        if (!transaction) throw Object.assign(new Error('Transaksi tidak ditemukan'), { statusCode: 404 });
+        if (transaction.status === status) {
+            await client.query('COMMIT');
+            return res.json({ message: 'Status sudah sama' });
         }
-
-        const currentStatus = trxQuery.rows[0].status;
-        const trxType = trxQuery.rows[0].type;
-
-        if (currentStatus === status) {
-            await client.query('ROLLBACK');
-            return res.status(200).json({ message: "Status sudah sama, tidak ada perubahan" });
-        }
-
-        // 2. Ambil item-item dalam transaksi
-        const itemsRes = await client.query('SELECT item_id, item_type FROM transaction_items WHERE transaction_id = $1', [id]);
-
-        // 3. Update status item (Drones / Accessories) berdasarkan perubahan status
-        let itemStatusToUpdate = null;
-
-        if (status === 'RETURN' && currentStatus !== 'RETURN') {
-            // Jika penjualan diretur, barang kembali 'Ready'. Jika pembelian diretur, barang jadi 'Returned'
-            itemStatusToUpdate = trxType === 'SALE' ? 'Ready' : 'Returned';
-        } else if ((status === 'SUCCESS' || status === 'PROCESS') && currentStatus === 'RETURN') {
-            // Jika batal retur, kembalikan ke status asalnya (jika SALE jadi Sold, jika PURCHASE jadi Ready)
-            itemStatusToUpdate = trxType === 'SALE' ? 'Sold' : 'Ready';
-        }
-
-        if (itemStatusToUpdate) {
-            for (const item of itemsRes.rows) {
-                const tableName = item.item_type === 'Drone' ? 'drones' : 'accessory_items';
-                await client.query(`UPDATE ${tableName} SET status = $1 WHERE id = $2`, [itemStatusToUpdate, item.item_id]);
+        const { rows: items } = await client.query(
+            'SELECT * FROM transaction_items WHERE transaction_id = $1 ORDER BY id', [transactionId]);
+        if (transaction.type === 'SALE') {
+            if (transaction.status !== 'PROCESS' || !['SUCCESS', 'RETURN', 'CANCELLED'].includes(status)) {
+                throw combo.conflict('Penjualan final hanya dapat dibalik melalui refund');
             }
+            const legacy = items.every(item => item.stock_acquisition_id === null);
+            if (status === 'SUCCESS' && legacy) {
+                for (const item of items) {
+                    const unit = await combo.getStock(client, item.item_type, item.item_id);
+                    if (unit.status !== 'Sold') throw combo.conflict('Periksa status stok pesanan lama');
+                }
+                const { rowCount: rivals } = await client.query(
+                    `SELECT 1 FROM transaction_items line JOIN transaction_items other
+                       ON other.item_id = line.item_id AND other.item_type = line.item_type
+                      AND other.transaction_id <> line.transaction_id
+                     JOIN transactions t ON t.id = other.transaction_id
+                     WHERE line.transaction_id = $1 AND t.type = 'SALE'
+                       AND t.status IN ('PROCESS','SUCCESS') LIMIT 1`, [transactionId]);
+                if (rivals) throw combo.conflict('Unit pesanan lama terhubung ke transaksi penjualan lain');
+                await client.query("UPDATE transactions SET status = 'SUCCESS' WHERE id = $1", [transactionId]);
+            } else if (status === 'SUCCESS') {
+                const lines = await combo.checkSaleItems(client, items, { statuses: ['Reserved'] });
+                const { rows: reservations } = await client.query(
+                    'SELECT acquisition_id FROM stock_reservations WHERE sale_transaction_id = $1 AND released_at IS NULL',
+                    [transactionId]);
+                if (lines.some(line => !reservations.some(row => row.acquisition_id === line.stock.acquisition_id))) {
+                    throw combo.conflict('Reservasi penjualan tidak lengkap');
+                }
+                await combo.completeSale(client, transactionId, lines);
+            } else {
+                const { rows: conflicts } = await client.query(
+                    `SELECT 1 FROM transaction_items line JOIN transaction_items other
+                       ON other.item_id = line.item_id AND other.item_type = line.item_type
+                      AND other.transaction_id <> line.transaction_id
+                     JOIN transactions t ON t.id = other.transaction_id
+                     WHERE line.transaction_id = $1 AND t.type = 'SALE'
+                       AND t.status IN ('SUCCESS','PROCESS') LIMIT 1`, [transactionId]);
+                if (legacy && conflicts.length) throw combo.conflict('Stok penjualan lama perlu diperiksa manual');
+                for (const item of items) {
+                    await client.query(
+                        `UPDATE ${combo.stockTable(item.item_type)} SET status = 'Ready'
+                         WHERE id = $1 AND status = $2`, [item.item_id, legacy ? 'Sold' : 'Reserved']);
+                }
+                await client.query(
+                    "UPDATE stock_reservations SET released_at = now(), release_reason = 'CANCELLED' WHERE sale_transaction_id = $1 AND released_at IS NULL",
+                    [transactionId]);
+                await client.query("UPDATE transactions SET status = 'RETURN' WHERE id = $1", [transactionId]);
+            }
+        } else if (transaction.type === 'PURCHASE') {
+            if (status !== 'SUCCESS' || transaction.status !== 'PROCESS') {
+                throw combo.conflict('Gunakan retur pembelian untuk barang yang dikembalikan');
+            }
+            await client.query("UPDATE transactions SET status = 'SUCCESS' WHERE id = $1", [transactionId]);
+        } else {
+            if (!['SUCCESS', 'PROCESS', 'RETURN'].includes(status)) throw combo.conflict('Status tidak valid');
+            const { rowCount: adjustment } = await client.query(
+                'SELECT 1 FROM stock_cost_adjustments WHERE source_transaction_id = $1', [transactionId]);
+            if (['SALE_REFUND','PURCHASE_RETURN'].includes(transaction.type) || adjustment) {
+                throw combo.conflict('Retur atau penyesuaian modal sudah final');
+            }
+            await client.query('UPDATE transactions SET status = $2 WHERE id = $1', [transactionId, status]);
         }
-
-        // 4. Update status transaksi
-        await client.query('UPDATE transactions SET status = $1 WHERE id = $2', [status, id]);
-
         await client.query('COMMIT');
-        res.json({ message: `Status transaksi berhasil diubah menjadi ${status}` });
-
+        res.json({ message: 'Status transaksi berhasil diubah' });
     } catch (err) {
         await client.query('ROLLBACK');
-        console.error("Update Transaction Status Error:", err);
-        res.status(500).json({ error: err.message });
+        res.status(err.statusCode || 500).json({ error: err.message });
     } finally {
         client.release();
     }
@@ -323,7 +293,7 @@ const getTransactionDetails = async (req, res) => {
                 ti.item_type,
                 ti.item_id,
                 ti.price,
-                ti.cogs,
+                ti.cogs, ti.cogs_status, ti.stock_acquisition_id, ti.package_drone_id,
                 CASE 
                     WHEN ti.item_type = 'Drone' THEN dm.model_name
                     WHEN ti.item_type = 'Accessory' THEN acc.name
@@ -346,7 +316,8 @@ const getTransactionDetails = async (req, res) => {
         transaction.items = itemsRes.rows;
 
         // Calculate total profit
-        transaction.total_profit = parseFloat(transaction.total_amount) - parseFloat(transaction.total_cogs);
+        transaction.total_profit = (transaction.type === 'SALE' && transaction.status !== 'SUCCESS') || transaction.items.some(item => item.cogs_status === 'UNKNOWN')
+            ? null : parseFloat(transaction.total_amount) - parseFloat(transaction.total_cogs);
 
         res.json({
             message: "Berhasil mengambil detail transaksi",
@@ -366,32 +337,21 @@ const deleteTransaction = async (req, res) => {
 
     try {
         await client.query('BEGIN');
+        await combo.lockInventory(client);
 
         // 1. Get transaction info
-        const trxQuery = await client.query('SELECT type FROM transactions WHERE id = $1', [id]);
+        const trxQuery = await client.query('SELECT type, status FROM transactions WHERE id = $1', [id]);
         if (trxQuery.rowCount === 0) {
             await client.query('ROLLBACK');
             return res.status(404).json({ message: "Transaksi tidak ditemukan" });
         }
         const trxType = trxQuery.rows[0].type;
-
-        // 2. Get all transaction items
-        const itemsRes = await client.query('SELECT item_id, item_type FROM transaction_items WHERE transaction_id = $1', [id]);
-
-        // 3. Process items based on transaction type
-        for (const item of itemsRes.rows) {
-            const tableName = item.item_type === 'Drone' ? 'drones' : 'accessory_items';
-            
-            if (trxType === 'SALE') {
-                // Return stock to 'Ready'
-                await client.query(`UPDATE ${tableName} SET status = 'Ready' WHERE id = $1`, [item.item_id]);
-            } else if (trxType === 'PURCHASE') {
-                // Delete stock entirely
-                await client.query(`DELETE FROM ${tableName} WHERE id = $1`, [item.item_id]);
-            }
+        const { rowCount: adjustment } = await client.query(
+            'SELECT 1 FROM stock_cost_adjustments WHERE source_transaction_id = $1', [id]);
+        if (['SALE','PURCHASE','SALE_REFUND','PURCHASE_RETURN'].includes(trxType) || adjustment) {
+            throw combo.conflict('Transaksi berjejak stok tidak dapat dihapus. Gunakan pembatalan atau retur.');
         }
 
-        // 4. Delete from transaction_items
         await client.query('DELETE FROM transaction_items WHERE transaction_id = $1', [id]);
 
         // 5. Delete the transaction itself
@@ -399,16 +359,13 @@ const deleteTransaction = async (req, res) => {
 
         await client.query('COMMIT');
         
-        const message = trxType === 'SALE' 
-            ? "Transaksi penjualan berhasil dihapus dan status barang telah dikembalikan menjadi Ready"
-            : "Transaksi pembelian berhasil dihapus beserta data barang yang dibeli";
-            
+        const message = 'Transaksi berhasil dihapus';
         res.json({ message });
 
     } catch (err) {
         await client.query('ROLLBACK');
         console.error("Delete Transaction Error:", err);
-        res.status(500).json({ error: err.message });
+        res.status(err.statusCode || 500).json({ error: err.message });
     } finally {
         client.release();
     }

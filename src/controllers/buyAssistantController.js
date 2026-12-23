@@ -1,3 +1,4 @@
+const comboStock = require('../services/comboStock');
 const db = require('../config/db');
 const uploadToImgBB = require('../libraries/imageUploader');
 
@@ -347,8 +348,8 @@ async function enrichBuyAssistantRows(rows) {
             db.query(`
                 SELECT
                     COALESCE(SUM(CASE
-                        WHEN type IN ('SALE', 'CAPITAL_INJECTION', 'LOAN_TAKEN', 'REFUND') AND status = 'SUCCESS' THEN ABS(total_amount)
-                        WHEN type IN ('PURCHASE', 'LOAN_REPAYMENT', 'REPAIR', 'PRIVE') AND status IN ('SUCCESS', 'PROCESS') THEN -ABS(total_amount)
+                        WHEN type IN ('SALE', 'CAPITAL_INJECTION', 'LOAN_TAKEN', 'REFUND', 'PURCHASE_RETURN') AND status = 'SUCCESS' THEN ABS(total_amount)
+                        WHEN type IN ('PURCHASE', 'LOAN_REPAYMENT', 'REPAIR', 'PRIVE', 'SALE_REFUND') AND status IN ('SUCCESS', 'PROCESS') THEN -ABS(total_amount)
                         ELSE 0
                     END), 0)::float AS cash_available,
                     COALESCE(SUM(CASE
@@ -1702,8 +1703,8 @@ const getHunterContext = async function (req, res) {
             db.query(`
                 SELECT
                     COALESCE(SUM(CASE
-                        WHEN type IN ('SALE', 'CAPITAL_INJECTION', 'LOAN_TAKEN', 'REFUND') AND status = 'SUCCESS' THEN ABS(total_amount)
-                        WHEN type IN ('PURCHASE', 'LOAN_REPAYMENT', 'REPAIR', 'PRIVE') AND status IN ('SUCCESS', 'PROCESS') THEN -ABS(total_amount)
+                        WHEN type IN ('SALE', 'CAPITAL_INJECTION', 'LOAN_TAKEN', 'REFUND', 'PURCHASE_RETURN') AND status = 'SUCCESS' THEN ABS(total_amount)
+                        WHEN type IN ('PURCHASE', 'LOAN_REPAYMENT', 'REPAIR', 'PRIVE', 'SALE_REFUND') AND status IN ('SUCCESS', 'PROCESS') THEN -ABS(total_amount)
                         ELSE 0
                     END), 0)::float AS cash_available,
                     COALESCE(SUM(CASE
@@ -1767,6 +1768,7 @@ const executePurchaseFromProspect = async function (req, res) {
     const client = await db.pool.connect();
     try {
         await client.query('BEGIN');
+        await comboStock.lockInventory(client);
 
         const prospectRes = await client.query(
             `SELECT
@@ -1987,6 +1989,8 @@ const executePurchaseFromProspect = async function (req, res) {
              VALUES ($1, $2, $3, $4, 1)`,
             [transactionId, itemType, stockItemId, finalDealPrice]
         );
+
+        await comboStock.recordPurchase(client, transactionId);
 
         // Mark prospect as Bought & update final agreed price
         await client.query(

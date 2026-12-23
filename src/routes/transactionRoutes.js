@@ -1,6 +1,13 @@
 const express = require('express');
 const router = express.Router();
 const transactionController = require('../controllers/transactionController');
+const combo = require('../controllers/comboStockController');
+
+router.get('/package-sales', combo.getPackageSales);
+router.post('/:id/sale-refunds', combo.refundSale);
+router.post('/:id/purchase-returns', combo.returnPurchase);
+router.post('/:id/receive-stock', combo.receivePurchase);
+router.post('/:id/amend-pending-sale', combo.amendPendingSale);
 
 // GET /api/v1/transactions
 router.get('/', transactionController.getTransactions);

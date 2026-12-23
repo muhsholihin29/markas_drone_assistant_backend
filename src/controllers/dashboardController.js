@@ -20,34 +20,46 @@ const getDashboardData = async (req, res) => {
         ] = await Promise.all([
             // 1. Sales Overview (Bulan Ini + Real-time MoM Apple-to-Apple + Settled vs Pending Profit)
             db.query(`
-        SELECT 
-          COALESCE(SUM(t.total_amount) FILTER (
-            WHERE date_trunc('month', t.date) = date_trunc('month', CURRENT_DATE)
-          ), 0) as total_sales,
-          COALESCE(SUM(t.total_amount - t.total_cogs) FILTER (
-            WHERE date_trunc('month', t.date) = date_trunc('month', CURRENT_DATE)
-          ), 0) as total_profit,
-          COALESCE(SUM(t.total_amount - t.total_cogs) FILTER (
-            WHERE date_trunc('month', t.date) = date_trunc('month', CURRENT_DATE)
-              AND t.status = 'SUCCESS'
-          ), 0) as settled_profit,
-          COALESCE(SUM(t.total_amount - t.total_cogs) FILTER (
-            WHERE date_trunc('month', t.date) = date_trunc('month', CURRENT_DATE)
-              AND t.status = 'PROCESS'
-          ), 0) as pending_profit,
-          COALESCE(SUM(t.total_amount - t.total_cogs) FILTER (
-            WHERE t.date >= date_trunc('month', CURRENT_DATE - INTERVAL '1 month')
-              AND t.date < date_trunc('month', CURRENT_DATE)
-              AND EXTRACT(DAY FROM t.date) <= EXTRACT(DAY FROM CURRENT_DATE)
-          ), 0) as prev_month_same_period_profit,
-          COALESCE(SUM(t.total_amount - t.total_cogs) FILTER (
-            WHERE date_trunc('month', t.date) = date_trunc('month', CURRENT_DATE - INTERVAL '1 month')
-          ), 0) as prev_month_full_profit
-        FROM transactions t
-        WHERE t.type = 'SALE' 
-          AND t.status IN ('SUCCESS', 'PROCESS')
-          AND t.date >= date_trunc('month', CURRENT_DATE - INTERVAL '1 month')
-          AND t.date < date_trunc('month', CURRENT_DATE) + INTERVAL '1 month'
+        WITH sales AS (
+          SELECT t.*,
+             CASE WHEN t.type = 'SALE_REFUND' THEN -t.total_amount ELSE t.total_amount END AS signed_amount,
+             CASE WHEN EXISTS (
+                 SELECT 1 FROM transaction_items i
+                 WHERE i.transaction_id = t.id AND i.cogs_status = 'UNKNOWN'
+             ) OR (t.status = 'PROCESS' AND EXISTS (
+                 SELECT 1 FROM transaction_items i
+                 WHERE i.transaction_id = t.id AND i.stock_acquisition_id IS NOT NULL
+             )) THEN NULL
+             WHEN t.type = 'SALE_REFUND' THEN t.total_cogs - t.total_amount
+             ELSE t.total_amount - t.total_cogs END AS gross_profit
+          FROM transactions t
+          WHERE t.type IN ('SALE','SALE_REFUND') AND t.status IN ('SUCCESS','PROCESS')
+            AND t.date >= date_trunc('month', CURRENT_DATE - INTERVAL '1 month')
+            AND t.date < date_trunc('month', CURRENT_DATE) + INTERVAL '1 month'
+        )
+        SELECT
+          COALESCE(SUM(signed_amount) FILTER (
+            WHERE date_trunc('month', date) = date_trunc('month', CURRENT_DATE)
+          ), 0) AS total_sales,
+          COALESCE(SUM(gross_profit) FILTER (
+            WHERE date_trunc('month', date) = date_trunc('month', CURRENT_DATE) AND status = 'SUCCESS'
+          ), 0) AS total_profit,
+          COALESCE(SUM(gross_profit) FILTER (
+            WHERE date_trunc('month', date) = date_trunc('month', CURRENT_DATE) AND status = 'SUCCESS'
+          ), 0) AS settled_profit,
+          COALESCE(SUM(gross_profit) FILTER (
+            WHERE date_trunc('month', date) = date_trunc('month', CURRENT_DATE) AND status = 'PROCESS'
+          ), 0) AS pending_profit,
+          COALESCE(SUM(gross_profit) FILTER (
+            WHERE date >= date_trunc('month', CURRENT_DATE - INTERVAL '1 month')
+              AND date < date_trunc('month', CURRENT_DATE)
+              AND EXTRACT(DAY FROM date) <= EXTRACT(DAY FROM CURRENT_DATE) AND status = 'SUCCESS'
+          ), 0) AS prev_month_same_period_profit,
+          COALESCE(SUM(gross_profit) FILTER (
+            WHERE date_trunc('month', date) = date_trunc('month', CURRENT_DATE - INTERVAL '1 month')
+              AND status = 'SUCCESS'
+          ), 0) AS prev_month_full_profit
+        FROM sales
       `),
 
             // 2. Stock Card: Ready Stock (+ 4-Tier Aging Health Breakdown: <=90d, 91-180d, 181-365d, >365d)
@@ -257,8 +269,8 @@ const getDashboardData = async (req, res) => {
             db.query(`
         SELECT
           COALESCE(SUM(CASE
-            WHEN type IN ('SALE', 'CAPITAL_INJECTION', 'LOAN_TAKEN', 'REFUND') AND status = 'SUCCESS' THEN ABS(total_amount)
-            WHEN type IN ('PURCHASE', 'LOAN_REPAYMENT', 'REPAIR', 'PRIVE') AND status IN ('SUCCESS', 'PROCESS') THEN -ABS(total_amount)
+            WHEN type IN ('SALE', 'CAPITAL_INJECTION', 'LOAN_TAKEN', 'REFUND', 'PURCHASE_RETURN') AND status = 'SUCCESS' THEN ABS(total_amount)
+            WHEN type IN ('PURCHASE', 'LOAN_REPAYMENT', 'REPAIR', 'PRIVE', 'SALE_REFUND') AND status IN ('SUCCESS', 'PROCESS') THEN -ABS(total_amount)
             ELSE 0
           END), 0)::numeric AS cash_available,
           COALESCE(SUM(CASE

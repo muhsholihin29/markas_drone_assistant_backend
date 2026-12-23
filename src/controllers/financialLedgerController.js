@@ -4,14 +4,16 @@ const cashInTypes = {
     SALE: 'Sales',
     LOAN_TAKEN: 'Loan In',
     CAPITAL_INJECTION: 'Capital',
-    REFUND: 'Refund'
+    REFUND: 'Refund',
+    PURCHASE_RETURN: 'Retur pemasok'
 };
 
 const cashOutTypes = {
     PURCHASE: 'Purchase',
     REPAIR: 'Repair',
     LOAN_REPAYMENT: 'Loan Out',
-    PRIVE: 'Prive'
+    PRIVE: 'Prive',
+    SALE_REFUND: 'Refund pelanggan'
 };
 
 const actionTypeMap = {
@@ -28,8 +30,8 @@ const getSignedAmountSql = (alias = '') => {
 
     return `
     CASE
-        WHEN ${prefix}type IN ('SALE', 'CAPITAL_INJECTION', 'LOAN_TAKEN', 'REFUND') THEN ABS(${prefix}total_amount)
-        WHEN ${prefix}type IN ('PURCHASE', 'LOAN_REPAYMENT', 'REPAIR', 'PRIVE') THEN -ABS(${prefix}total_amount)
+        WHEN ${prefix}type IN ('SALE', 'CAPITAL_INJECTION', 'LOAN_TAKEN', 'REFUND', 'PURCHASE_RETURN') THEN ABS(${prefix}total_amount)
+        WHEN ${prefix}type IN ('PURCHASE', 'LOAN_REPAYMENT', 'REPAIR', 'PRIVE', 'SALE_REFUND') THEN -ABS(${prefix}total_amount)
         ELSE 0
     END
 `;
@@ -40,8 +42,8 @@ const getLiquidSignedAmountSql = (alias = '') => {
 
     return `
     CASE
-        WHEN ${prefix}type IN ('SALE', 'CAPITAL_INJECTION', 'LOAN_TAKEN', 'REFUND') AND ${prefix}status = 'SUCCESS' THEN ABS(${prefix}total_amount)
-        WHEN ${prefix}type IN ('PURCHASE', 'LOAN_REPAYMENT', 'REPAIR', 'PRIVE') AND ${prefix}status IN ('SUCCESS', 'PROCESS') THEN -ABS(${prefix}total_amount)
+        WHEN ${prefix}type IN ('SALE', 'CAPITAL_INJECTION', 'LOAN_TAKEN', 'REFUND', 'PURCHASE_RETURN') AND ${prefix}status = 'SUCCESS' THEN ABS(${prefix}total_amount)
+        WHEN ${prefix}type IN ('PURCHASE', 'LOAN_REPAYMENT', 'REPAIR', 'PRIVE', 'SALE_REFUND') AND ${prefix}status IN ('SUCCESS', 'PROCESS') THEN -ABS(${prefix}total_amount)
         ELSE 0
     END
 `;

@@ -2,6 +2,11 @@ const express = require('express');
 const router = express.Router();
 const inventoryController = require('../controllers/inventoryController');
 const multer = require('multer');
+const combo = require('../controllers/comboStockController');
+
+router.get('/stocks/drones/:id/package-history', combo.getPackageHistory);
+router.post('/stock-cost-adjustments', combo.adjustCost);
+router.post('/stocks/accessory_items/:id/package-position', combo.moveAccessory);
 
 // Konfigurasi Multer (Simpan di memory atau disk sementara)
 const storage = multer.diskStorage({
