@@ -1,5 +1,6 @@
 // src/controllers/dashboardController.js
 const db = require('../config/db');
+const estimatedProfit = require('../services/estimatedProfit');
 
 const getDashboardData = async (req, res) => {
     try {
@@ -23,13 +24,11 @@ const getDashboardData = async (req, res) => {
         WITH sales AS (
           SELECT t.*,
              CASE WHEN t.type = 'SALE_REFUND' THEN -t.total_amount ELSE t.total_amount END AS signed_amount,
-             CASE WHEN EXISTS (
+             CASE WHEN t.status = 'PROCESS' THEN ${estimatedProfit}
+             WHEN EXISTS (
                  SELECT 1 FROM v_effective_items i
                  WHERE i.transaction_id = t.id AND i.effective_cogs IS NULL
-             ) OR (t.status = 'PROCESS' AND EXISTS (
-                 SELECT 1 FROM transaction_items i
-                 WHERE i.transaction_id = t.id AND i.stock_acquisition_id IS NOT NULL
-             )) THEN NULL
+             ) THEN NULL
              WHEN t.type = 'SALE_REFUND' THEN t.effective_cogs - t.total_amount
              ELSE t.total_amount - t.effective_cogs END AS gross_profit
           FROM v_effective_transactions t

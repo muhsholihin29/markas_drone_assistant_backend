@@ -88,6 +88,8 @@ test('alur Combo pada PostgreSQL lokal terisolasi', { skip: process.env.COMBO_PG
         const sale = { total_price: 7000, status: 'PROCESS', request_id:'a2451112-991f-4eeb-ab17-22278b009001',
             items: [{ item_type:'Drone', item_id:1, price:7000 }] };
         const held = await call('POST','/transactions/sale',sale);
+        const unknown = await call('GET','/transactions?type=SALE&status=PROCESS');
+        assert.equal(unknown.data.transactions[0].estimated_profit,null);
         assert.equal(held.status,201,JSON.stringify(held.data));
         assert.deepEqual(await call('POST','/transactions/sale',sale), held);
         const competing = await call('POST','/transactions/sale',{...sale,request_id:null});
@@ -321,6 +323,23 @@ test('alur Combo pada PostgreSQL lokal terisolasi', { skip: process.env.COMBO_PG
             assert.equal(sale.status,201,JSON.stringify(sale.data));
             return sale.data;
         };
+        const pendingDrone = await buyCombo('ESTIMATE');
+        const saleHistory = async () => (await call('GET','/transactions?type=SALE')).data;
+        const before = (await saleHistory()).summary.total_profit;
+        const pending = await call('POST','/transactions/sale',{status:'PROCESS',total_price:10254750,
+            items:[{item_type:'Drone',item_id:pendingDrone,price:10254750}]});
+        const pendingSale = pending.data.transaction_id;
+        const during = await saleHistory();
+        const row = during.transactions.find(i=>i.id===pendingSale);
+        assert.equal(row.profit,null);
+        assert.equal(row.estimated_profit,254750);
+        assert.equal(during.summary.total_profit,before);
+        assert.equal((await call('GET','/transactions/'+pendingSale)).data.transaction.estimated_profit,254750);
+        assert.equal((await call('PATCH','/transactions/'+pendingSale+'/status',{status:'SUCCESS'})).status,200);
+        const after = await saleHistory();
+        assert.equal(after.summary.total_profit,before+254750);
+        assert.equal(after.transactions.find(i=>i.id===pendingSale).estimated_profit,null);
+
         const full = await buyCombo('FULL');
         assert.equal((await sell(full,11000000)).net_profit,1000000);
         const reportFull = (await call('GET','/transactions/package-sales')).data;

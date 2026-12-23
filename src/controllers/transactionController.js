@@ -1,5 +1,6 @@
 const db = require('../config/db');
 const combo = require('../services/comboStock');
+const estimatedProfit = require('../services/estimatedProfit');
 
 // POST /transactions/sale
 const createSale = async (req, res) => {
@@ -79,6 +80,7 @@ const getTransactions = async (req, res) => {
                 ) as title,
                 t.date::text,
                 t.total_amount::float as amount,
+                ${estimatedProfit} AS estimated_profit,
                 CASE WHEN t.type = 'SALE' AND (t.status <> 'SUCCESS' OR EXISTS (SELECT 1 FROM v_effective_items line WHERE line.transaction_id = t.id AND line.effective_cogs IS NULL)) THEN NULL ELSE (t.total_amount - t.effective_cogs)::float END as profit,
                 t.notes,
                 t.platform,
@@ -151,7 +153,7 @@ const getTransactions = async (req, res) => {
         const summaryQuery = `
             SELECT 
                 SUM(t.amount)::float as total_amount,
-                SUM(t.profit)::float as total_profit,
+                SUM(t.profit) FILTER (WHERE t.status = 'SUCCESS')::float as total_profit,
                 COUNT(t.id)::int as total_count
             FROM (
                 ${query.split('ORDER BY')[0]}
@@ -274,6 +276,7 @@ const getTransactionDetails = async (req, res) => {
         const trxQuery = `
             SELECT 
                 t.id, t.date::text as date, t.total_amount, t.total_cogs AS original_cogs,t.effective_cogs AS total_cogs,
+                ${estimatedProfit} AS estimated_profit,
                 t.notes, t.platform, t.type, t.status
             FROM v_effective_transactions t
             WHERE t.id = $1
