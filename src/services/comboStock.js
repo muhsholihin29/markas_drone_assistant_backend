@@ -97,7 +97,7 @@ async function recordPurchase(client, transactionId, options = {}) {
 async function getStock(client, type, itemId) {
     const table = stockTable(type);
     const { rows: [stock] } = await client.query(
-        `SELECT i.*, a.id AS acquisition_id, a.received_at, a.superseded_at,
+        `SELECT i.*, a.id AS acquisition_id, a.received_at, a.superseded_at, a.purchase_lot_id, a.parent_acquisition_id,
               coalesce((SELECT sum(item.delta_rp) FROM stock_cost_adjustment_items item
                         WHERE item.acquisition_id = a.id), 0) AS accumulated_delta,
               CASE WHEN a.original_cost_rp IS NOT NULL OR EXISTS (

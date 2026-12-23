@@ -44,7 +44,7 @@ test('alur Combo pada PostgreSQL lokal terisolasi', { skip: process.env.COMBO_PG
         await db.query(`
             CREATE TABLE drone_models (id serial PRIMARY KEY, model_name text);
             CREATE TABLE drone_sub_models (id serial PRIMARY KEY, model_id int REFERENCES drone_models, name text);
-            CREATE TABLE accessories (id serial PRIMARY KEY, name text);
+            CREATE TABLE accessories (id serial PRIMARY KEY, name text, compatible_drone_model_ids jsonb DEFAULT '[1]');
             CREATE TABLE drones (id serial PRIMARY KEY, model_id int REFERENCES drone_models, sub_model_id int REFERENCES drone_sub_models,
                 serial_number text, purchase_price numeric, est_sell_price numeric, status text, condition text,
                 condition_score int, notes text, purchase_date date);
@@ -66,6 +66,11 @@ test('alur Combo pada PostgreSQL lokal terisolasi', { skip: process.env.COMBO_PG
         const migration = readFileSync('migrations/001_combo_stock_history.sql','utf8');
         await db.query(migration);
         await db.query(migration);
+        const migrationClient = await db.pool.connect();
+        try {
+            await require('../migrations/v2')(migrationClient);
+            await require('../migrations/v2')(migrationClient);
+        } finally { migrationClient.release(); }
         assert.equal((await db.query("SELECT count(*)::int AS n FROM drone_package_operations WHERE kind='BASELINE'")).rows[0].n, 1);
 
         const stock = require('../src/services/comboStock');
@@ -216,14 +221,18 @@ test('alur Combo pada PostgreSQL lokal terisolasi', { skip: process.env.COMBO_PG
                 {acc_model_id:1,purchase_price:500,serial_number:'BARU-500'}
             ])
         })) newBundle.set(key,value);
+        newBundle.set('request_id','a2451112-991f-4eeb-ab17-22278b009097');
         const bought = await fetch(base + '/inventory/stocks',{method:'POST',body:newBundle});
         const boughtUnit = await bought.json();
         assert.equal(bought.status,201,JSON.stringify(boughtUnit));
+        const replay = await fetch(base + '/inventory/stocks',{method:'POST',body:newBundle});
+        assert.deepEqual(await replay.json(),boughtUnit);
         const newPurchase = (await db.query('SELECT * FROM purchase_combos ORDER BY id DESC LIMIT 1')).rows[0];
         assert.equal(newPurchase.total_cost_rp,2500);
         const source = await call('GET','/inventory/stocks/drones/' + boughtUnit.id);
         assert.equal(source.status,200,JSON.stringify(source.data));
-        assert.deepEqual(source.data.acquisition,{combo_id:newPurchase.id,purchase_transaction_id:newPurchase.purchase_transaction_id,cost_known:true});
+        assert.ok(source.data.acquisition.purchase_lot_id);
+        assert.deepEqual(source.data.acquisition,{...source.data.acquisition,combo_id:newPurchase.id,purchase_transaction_id:newPurchase.purchase_transaction_id,cost_known:true});
         assert.equal((await db.query('SELECT count(*)::int AS n FROM stock_acquisitions WHERE combo_id=$1',[newPurchase.id])).rows[0].n,2);
         assert.equal((await db.query('SELECT count(*)::int AS n FROM stock_acquisitions WHERE accessory_item_id=$1',[linked[0].id])).rows[0].n,1);
         assert.equal((await db.query('SELECT drone_id FROM accessory_items WHERE id=$1',[linked[0].id])).rows[0].drone_id,boughtUnit.id);
@@ -271,7 +280,10 @@ test('alur Combo pada PostgreSQL lokal terisolasi', { skip: process.env.COMBO_PG
         await db.query(
             "INSERT INTO stock_acquisitions (drone_id,original_cost_rp,cost_source,received_at) VALUES ($1,10304000,'MANUAL',now())",
             [editUnit.id]);
+        legacyEdit.set('request_id','a2451112-991f-4eeb-ab17-22278b009098');
         const savedLegacyEdit = await fetch(base + '/inventory/stocks/' + editUnit.id,{method:'PUT',body:legacyEdit});
+        const repeated = await fetch(base + '/inventory/stocks/' + editUnit.id,{method:'PUT',body:legacyEdit});
+        assert.equal(repeated.status,200,await repeated.text());
         assert.equal(savedLegacyEdit.status,200,await savedLegacyEdit.text());
         const { rows: [costAfterEdit] } = await db.query(
             `SELECT d.purchase_price AS body_cost, a.original_cost_rp,
@@ -279,9 +291,89 @@ test('alur Combo pada PostgreSQL lokal terisolasi', { skip: process.env.COMBO_PG
              FROM drones d JOIN stock_acquisitions a ON a.drone_id=d.id
              JOIN accessory_items accessory ON accessory.drone_id=d.id WHERE d.id=$1
              GROUP BY d.purchase_price, a.original_cost_rp`, [editUnit.id]);
-        assert.deepEqual(costAfterEdit,{body_cost:10304000,original_cost_rp:10304000,accessory_cost:2250000,accessory_count:3});
+        assert.deepEqual(costAfterEdit,{body_cost:8054000,original_cost_rp:10304000,accessory_cost:2250000,accessory_count:3});
         const accessoryNotes = await db.query('SELECT notes FROM accessory_items WHERE drone_id=$1 ORDER BY id',[editUnit.id]);
         assert.deepEqual(accessoryNotes.rows.map(row => row.notes),['Baterai pertama','Baterai kedua','Hub']);
+        const splitPath = '/inventory/stocks/drones/'+editUnit.id;
+        const tooMuch = await call('POST',splitPath+'/split',{items:[{acc_model_id:1,purchase_price:9000000}]});
+        assert.equal(tooMuch.status,409);
+        const result = await call('GET','/inventory/purchase-lots?drone_id='+editUnit.id);
+        assert.equal(result.status,200,JSON.stringify(result.data));
+        assert.equal(result.data[0].allocated_rp,10304000);
+        const hub = result.data[0].components.find(i=>i.cost===450000);
+        const reverse = await call('POST',splitPath+'/reverse-split',{accessory_item_id:hub.id});
+        assert.equal(reverse.status,201,JSON.stringify(reverse.data));
+        assert.equal((await db.query('select purchase_price from drones where id=$1',[editUnit.id])).rows[0].purchase_price,8504000);
+        assert.equal((await call('POST',splitPath+'/reverse-split',{accessory_item_id:hub.id})).status,409);
+
+        await db.query("INSERT INTO drone_sub_models(model_id,name) VALUES(1,'Combo'),(1,'Basic')");
+        async function buyCombo(sn) {
+            const row = new FormData();
+            for (const [k,v] of Object.entries({type:'Drone',model_id:'1',sub_model_id:'1',
+                name:'Combo',serial_number:sn,status:'Ready',condition:'Bekas',purchase_price:10000000,
+                est_sell_price:11000000,transaction_status:'SUCCESS'})) row.set(k,v);
+            const response = await fetch(base+'/inventory/stocks',{method:'POST',body:row});
+            assert.equal(response.status,201);
+            return (await response.json()).id;
+        }
+        const sell = async (id,price,type='Drone')=> {
+            const sale = await call('POST','/transactions/sale',{total_price:price,items:[{item_type:type,item_id:id,price}]});
+            assert.equal(sale.status,201,JSON.stringify(sale.data));
+            return sale.data;
+        };
+        const full = await buyCombo('FULL');
+        assert.equal((await sell(full,11000000)).net_profit,1000000);
+        const reportFull = (await call('GET','/transactions/package-sales')).data;
+        assert.ok(reportFull.some(r=>r.sub_model_name_at_sale==='Combo' && r.package_key.length===0));
+        const sold = await buyCombo('POSTSALE');
+        const saleId = (await sell(sold,7000000)).transaction_id;
+        const retro = await call('POST','/inventory/stocks/drones/'+sold+'/split',{
+            items:[{acc_model_id:1,purchase_price:3000000}]});
+        assert.equal(retro.status,201,JSON.stringify(retro.data));
+        const corrected = (await call('GET','/transactions/'+saleId)).data.transaction;
+        assert.equal(corrected.original_cogs,10000000);
+        assert.equal(corrected.total_cogs,7000000);
+        assert.equal(corrected.total_profit,0);
+        const retail = await buyCombo('RETAIL');
+        const parts = await call('POST','/inventory/stocks/drones/'+retail+'/split',{
+            items:[{acc_model_id:1,purchase_price:3000000},{acc_model_id:1,purchase_price:2000000}]});
+        assert.equal(parts.data.remaining_rp,5000000);
+        await sell(retail,5500000);
+        await sell(parts.data.accessory_ids[0],3000000,'Accessory');
+        await sell(parts.data.accessory_ids[1],2000000,'Accessory');
+        const profit = (await call('GET','/inventory/purchase-lots?drone_id='+retail)).data[0];
+        assert.equal(profit.gross_profit_rp,500000);
+        assert.equal(profit.revenue_rp,10500000);
+        const mixedDrone = await buyCombo('MIXED');
+        const external = retro.data.accessory_ids[0];
+        const transfer = '/inventory/stocks/accessory_items/'+external+'/package-position';
+        assert.equal((await call('POST',transfer,{from_drone_id:null,to_drone_id:mixedDrone})).status,201);
+        assert.equal((await call('POST',transfer,{from_drone_id:mixedDrone,to_drone_id:null})).status,201);
+        assert.equal((await call('POST',transfer,{from_drone_id:null,to_drone_id:mixedDrone})).status,201);
+        const mixedEdit = new FormData();
+        for(const [key,value] of Object.entries({type:'Drone',model_id:1,sub_model_id:2,status:'Ready',
+            condition:'Bekas',purchase_price:10000000,est_sell_price:14000000})) mixedEdit.set(key,value);
+        const changed = await fetch(base+'/inventory/stocks/'+mixedDrone,{method:'PUT',body:mixedEdit});
+        assert.equal(changed.status,200,await changed.text());
+        assert.equal((await db.query('SELECT next_name FROM drone_sub_model_history WHERE drone_id=$1',[mixedDrone])).rows[0].next_name,'Basic');
+        const mixedSale = await call('POST','/transactions/sale',{total_price:14000001,items:[
+            {item_type:'Drone',item_id:mixedDrone,price:14000001},
+            {item_type:'Accessory',item_id:external,price:0,package_drone_id:mixedDrone}
+        ]});
+        assert.equal(mixedSale.data.total_cogs,13000000,JSON.stringify(mixedSale.data));
+        const revenue = (await db.query('SELECT sum(attributed_rp) amount FROM v_lot_sales WHERE mixed')).rows[0];
+        assert.equal(revenue.amount,14000001);
+        const conversion = await call('GET','/transactions/package-sales?group=conversion');
+        assert.equal(conversion.status,200,JSON.stringify(conversion.data));
+        assert.ok(conversion.data.some(x=>x.purchased_as==='Combo' && x.sub_model_name_at_sale==='Basic'));
+        const confirm = await call('POST','/inventory/confirm-package',{scope:'SALE',id:lineId,sub_model_id:1});
+        assert.equal(confirm.status,201,JSON.stringify(confirm.data));
+        const confirmOld = await call('POST','/inventory/confirm-package',{scope:'PURCHASE',id:result.data[0].id,sub_model_id:1});
+        assert.equal(confirmOld.status,201,JSON.stringify(confirmOld.data));
+        const returnedRetro = await call('POST','/transactions/'+saleId+'/sale-refunds',{
+            items:[{original_sale_item_id:corrected.items[0].transaction_item_id,stock_disposition:'READY',refund_amount_rp:7000000}]});
+        assert.equal(returnedRetro.status,201,JSON.stringify(returnedRetro.data));
+        assert.equal((await db.query('SELECT total_cogs FROM transactions WHERE id=$1',[returnedRetro.data.transaction_id])).rows[0].total_cogs,7000000);
 
 
 

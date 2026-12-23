@@ -6,6 +6,10 @@ const combo = require('../controllers/comboStockController');
 
 router.get('/stocks/drones/:id/package-history', combo.getPackageHistory);
 router.post('/stock-cost-adjustments', combo.adjustCost);
+router.post('/stocks/drones/:id/split', combo.split);
+router.post('/stocks/drones/:id/reverse-split', combo.reverseSplit);
+router.post('/confirm-package', combo.confirmPackage);
+router.get('/purchase-lots', combo.purchaseLots);
 router.post('/stocks/accessory_items/:id/package-position', combo.moveAccessory);
 
 // Konfigurasi Multer (Simpan di memory atau disk sementara)

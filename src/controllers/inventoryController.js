@@ -1,4 +1,5 @@
 const combo = require('../services/comboStock');
+const lots = require('../services/purchaseLots');
 const db = require('../config/db');
 const uploadToImgBB = require("../libraries/imageUploader");
 
@@ -21,7 +22,7 @@ const getStockItems = async (req, res) => {
                     d.notes,
                 d.created_at,
                 to_char(d.purchase_date, 'YYYY-MM-DD') as purchase_date,
-                d.sub_model_id,
+                d.sub_model_id,d.model_id,
 
                 -- COALESCE tetap sama, tapi isinya sekarang berupa array object
                 COALESCE(img.image_urls, '[]') as image_urls
@@ -58,7 +59,7 @@ const getStockItems = async (req, res) => {
                     ai.notes,
                 ai.created_at,
                 to_char(ai.purchase_date, 'YYYY-MM-DD'),
-                NULL::int as sub_model_id,
+                NULL::int as sub_model_id,ai.accessory_id AS model_id,
 
                 COALESCE(img.image_urls, '[]')
 
@@ -77,7 +78,7 @@ const getStockItems = async (req, res) => {
                 WHERE item_id = ai.id AND item_type = 'Accessory'
                     ) img ON true
 
-            WHERE ai.drone_id IS NULL
+            WHERE ai.drone_id IS NULL AND ai.status <> 'Voided'
 
             ORDER BY created_at DESC;
     `;
@@ -118,6 +119,11 @@ const createStock = async (req, res) => {
         } = req.body;
 
         combo.stockTable(type);
+        const cached = await combo.getCommand(client, 'ACQUIRE', req.body.request_id, req.body);
+        if (cached) {
+            await client.query('ROLLBACK');
+            return res.status(201).json(cached);
+        }
         let purchase_price = combo.rupiah(bodyPurchasePrice, 'Modal unit');
         const requestedBundle = bundle_items ? JSON.parse(bundle_items) : [];
         if (!Array.isArray(requestedBundle) || (type !== 'Drone' && requestedBundle.length)) {
@@ -125,6 +131,7 @@ const createStock = async (req, res) => {
         }
         const bundles = requestedBundle.filter(item => item.id == null);
         const attachments = requestedBundle.filter(item => item.id != null);
+        for (const item of bundles) await lots.checkCompatibility(client,model_id,item.acc_model_id);
         const received = req.body.goods_received !== false && req.body.goods_received !== 'false';
         if (attachments.length && !received) {
             throw combo.conflict('Aksesori stok eceran hanya dapat dipasang setelah drone diterima');
@@ -136,6 +143,7 @@ const createStock = async (req, res) => {
             if (oldStockIds.has(accessoryId) || stock.drone_id !== null || stock.status !== 'Ready') {
                 throw combo.conflict('Aksesori stok eceran tidak tersedia atau duplikat');
             }
+            await lots.checkCompatibility(client,model_id,stock.accessory_id);
             oldStockIds.add(accessoryId);
         }
         let weights;
@@ -153,11 +161,6 @@ const createStock = async (req, res) => {
         }
         await combo.packageOperation(client, received ? 'RECEIVE' : 'INBOUND',
             received ? 'Penerimaan pembelian' : 'Isi paket yang masih dipesan');
-        const cached = await combo.getCommand(client, 'ACQUIRE', req.body.request_id, req.body);
-        if (cached) {
-            await client.query('ROLLBACK');
-            return res.status(201).json(cached);
-        }
         let itemId; // ID dari item utama (Drone / Aksesoris Utama)
         let createdBundleObjects = []; // Array untuk menampung ID & Harga bundle yang baru diinsert
         let totalPurchaseAmount = parseFloat(purchase_price); // Inisialisasi Total dengan Harga Utama
@@ -402,11 +405,11 @@ const updateStock = async (req, res) => {
             return res.json(cached);
         }
         const existing = await combo.getStock(client, type, combo.id(id));
+        if (existing.status==='Voided') throw combo.conflict('Pembagian telah dibatalkan');
         if (['Reserved','Inbound'].includes(existing.status)) throw combo.conflict('Stok dipesan atau belum diterima');
         if (!['Ready', 'Repair', existing.status].includes(status) || (existing.status === 'Returned' && status !== 'Returned')) throw combo.conflict('Gunakan transaksi untuk mengubah status stok');
         if (existing.status === 'Sold' && status !== 'Sold') throw combo.conflict('Gunakan refund untuk mengembalikan stok terjual');
-        // Older Flutter builds can send a residual cost after editing the bundle.
-        // Only the separate cost-adjustment flow changes the recorded drone cost.
+        // Recompute the residual from the locked acquisition, including for V1 clients.
         if (type === 'Accessory' && existing.acquisition_id && purchase_price != null &&
             Number(purchase_price) !== Number(existing.purchase_price)) {
             throw combo.conflict('Gunakan koreksi modal untuk mengubah modal unit');
@@ -414,6 +417,7 @@ const updateStock = async (req, res) => {
 
         // 1. UPDATE DATA UTAMA (BODY)
         if (type === 'Drone') {
+            const operationId = await lots.beginEdit(client,id,'Edit paket');
             await client.query(`
         UPDATE drones
         SET model_id = $1, sub_model_id = $2, serial_number = $3, status = $4, condition = $5, condition_score = $6, notes = $7, est_sell_price = $8, purchase_price = $9, purchase_date = $10
@@ -435,6 +439,7 @@ const updateStock = async (req, res) => {
                     submitted.add(accessoryId);
                     const accessory = await combo.getStock(client, 'Accessory', accessoryId);
                     const target = item.is_detached ? null : Number(id);
+                    if (target && accessory.drone_id!==target) await lots.checkCompatibility(client,model_id,accessory.accessory_id);
                     if (accessory.drone_id !== target &&
                         (existing.status !== 'Ready' || accessory.status !== 'Ready' ||
                         (accessory.drone_id !== null && accessory.drone_id !== Number(id)))) {
@@ -452,10 +457,6 @@ const updateStock = async (req, res) => {
                     }
                     detached.push(item.id);
                 }
-                if (existing.status !== 'Ready' && bundles.some(item => !item.id)) {
-                    throw combo.conflict('Paket yang dipesan atau terjual tidak dapat diubah');
-                }
-                await combo.packageOperation(client, 'EDIT', 'Perubahan isi paket');
                 if (detached.length) {
                     await client.query('UPDATE accessory_items SET drone_id = NULL WHERE id = ANY($1::int[])', [detached]);
                 }
@@ -467,21 +468,12 @@ const updateStock = async (req, res) => {
                               WHERE id = $7`,
                             [id, item.serial_number, item.condition || condition, item.condition_score ?? item.score ?? null,
                                 item.notes ?? item.note, item.est_sell_price, item.id]);
-                    } else if (!item.id && !item.is_detached) {
-                        const { rows: [accessory] } = await client.query(
-                            `INSERT INTO accessory_items
-                             (serial_number, status, condition, condition_score, notes, est_sell_price, purchase_price,
-                              drone_id, accessory_id, purchase_date)
-                             VALUES ($1,'Ready',$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`,
-                            [item.serial_number, item.condition || condition, item.score ?? null, item.notes ?? item.note,
-                                item.est_sell_price, combo.rupiah(item.purchase_price ?? 0), id, item.acc_model_id, trxDate]);
-                        await client.query(
-                            `INSERT INTO stock_acquisitions (accessory_item_id, original_cost_rp, cost_source, received_at)
-                              VALUES ($1,$2,'MANUAL',now())`,
-                            [accessory.id, combo.rupiah(item.purchase_price ?? 0)]);
                     }
                 }
+                const included = bundles.filter(item=>!item.id);
+                if (included.length) await lots.split(client,{...existing,model_id,condition},included,operationId);
             }
+            await lots.finishEdit(client,operationId,existing);
 
         } else if (type === 'Accessory') {
             // Aksesoris eceran tidak punya bundle
@@ -662,11 +654,11 @@ const addStockAdjustment = async (req, res) => {
 
         if (unit.acquisition_id) {
             const { rows: [adjustment] } = await client.query(
-                "INSERT INTO stock_cost_adjustments (cost_kind, reason, source_transaction_id) VALUES ('PURCHASE_COST',$1,$2) RETURNING id",
-                [type + ' #' + trxId, trxId]);
+                "INSERT INTO stock_cost_adjustments (cost_kind,reason,source_transaction_id,purchase_lot_id) VALUES ($1,$2,$3,$4) RETURNING id",
+                [type==='REPAIR'?'REPAIR':'SUPPLIER_REFUND', type + ' #' + trxId,trxId,unit.purchase_lot_id]);
             await client.query(
-                'INSERT INTO stock_cost_adjustment_items (adjustment_id,acquisition_id,delta_rp) VALUES ($1,$2,$3)',
-                [adjustment.id, unit.acquisition_id, delta]);
+                'INSERT INTO stock_cost_adjustment_items (adjustment_id,acquisition_id,delta_rp,before_rp,after_rp) VALUES ($1,$2,$3,$4,$4::numeric+$3)',
+                [adjustment.id, unit.acquisition_id, delta,unit.purchase_price]);
         }
         await client.query('COMMIT');
 
@@ -832,13 +824,13 @@ const getStockDetail = async (req, res) => {
 
         const itemData = itemRes.rows[0];
         const { rows: [origin] } = await client.query(
-            `SELECT a.combo_id, line.transaction_id AS purchase_transaction_id,
+            `SELECT a.combo_id,a.purchase_lot_id,a.parent_acquisition_id,l.sub_model_name AS purchased_as,l.purchase_transaction_id AS purchase_transaction_id,
                     a.original_cost_rp IS NOT NULL OR EXISTS (
                         SELECT 1 FROM stock_cost_adjustment_items detail
                         JOIN stock_cost_adjustments header ON header.id = detail.adjustment_id
                         WHERE detail.acquisition_id = a.id AND header.cost_kind = 'ESTABLISH_COST'
                     ) AS cost_known
-             FROM stock_acquisitions a LEFT JOIN transaction_items line ON line.id = a.purchase_item_id
+             FROM stock_acquisitions a JOIN purchase_lots l ON l.id=a.purchase_lot_id
              WHERE a.${trxItemType === 'Drone' ? 'drone_id' : 'accessory_item_id'} = $1
                AND a.superseded_at IS NULL`, [id]);
 

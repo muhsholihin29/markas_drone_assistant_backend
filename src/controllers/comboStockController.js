@@ -1,5 +1,6 @@
 const db = require('../config/db');
 const stock = require('../services/comboStock');
+const lots = require('../services/purchaseLots');
 
 function write(action) {
     return async (req, res) => {
@@ -56,7 +57,7 @@ const refundSale = write(async (client, req) => {
 
     const { rows: saleLines } = await client.query(
         `SELECT i.*, coalesce(package.sale_drone_item_id, i.id) AS refund_group
-         FROM transaction_items i LEFT JOIN sale_package_items package ON package.sale_accessory_item_id = i.id
+         FROM v_effective_items i LEFT JOIN sale_package_items package ON package.sale_accessory_item_id = i.id
          WHERE i.transaction_id = $1`, [transactionId]);
     const used = new Map();
     const limits = new Map();
@@ -105,8 +106,8 @@ const refundSale = write(async (client, req) => {
             }
         }
         total += amount;
-        const cogs = disposition === 'MONEY_ONLY' ? 0 : Number(line.cogs ?? 0);
-        const cogsStatus = disposition !== 'MONEY_ONLY' && (line.cogs_status === 'UNKNOWN' || line.cogs === null)
+        const cogs = disposition === 'MONEY_ONLY' ? 0 : Number(line.effective_cogs ?? 0);
+        const cogsStatus = disposition !== 'MONEY_ONLY' && line.effective_cogs == null
             ? 'UNKNOWN' : 'KNOWN';
         reversedCogs += cogs;
         lines.push({ line, amount, disposition, cogs, cogsStatus, acquisitionId });
@@ -193,7 +194,7 @@ const returnPurchase = write(async (client, req) => {
 
 const adjustCost = write(async (client, req) => {
     const { kind, reason, items } = req.body;
-    if (!['REALLOCATION','PURCHASE_COST','ESTABLISH_COST'].includes(kind) ||
+    if (!['COGS_CORRECTION','REALLOCATION','PURCHASE_COST','ESTABLISH_COST'].includes(kind) ||
         typeof reason !== 'string' || !reason.trim() || !Array.isArray(items) || !items.length) {
         throw stock.conflict('Jenis, alasan, dan detail koreksi modal wajib diisi');
     }
@@ -213,34 +214,14 @@ const adjustCost = write(async (client, req) => {
         }
         const delta = target - Number(unit.acquisition_cost ?? unit.accumulated_delta);
         net += delta;
-        const { rows: [acquisition] } = await client.query('SELECT combo_id FROM stock_acquisitions WHERE id = $1', [unit.acquisition_id]);
-        let saleItemId = null;
-        if (unit.status === 'Sold') {
-            const { rows: [sale] } = await client.query(
-                `SELECT i.id FROM transaction_items i JOIN transactions t ON t.id = i.transaction_id
-                 WHERE i.stock_acquisition_id = $1 AND t.type = 'SALE' AND t.status = 'SUCCESS'
-                 ORDER BY i.id DESC LIMIT 1`, [unit.acquisition_id]);
-            if (!sale) throw stock.conflict('HPP penjualan lama perlu direkonsiliasi sebelum dikoreksi');
-            saleItemId = sale.id;
-        }
-        selected.push({ unit, comboId: acquisition.combo_id, itemType: input.item_type, itemId, target, delta, saleItemId });
+        selected.push({unit,itemType:input.item_type,target});
     }
-    if (kind === 'REALLOCATION' && (net !== 0 || !selected[0].comboId ||
-        selected.some(item => item.comboId !== selected[0].comboId))) {
-        throw stock.conflict('Realokasi wajib berada dalam satu Combo dan total perubahan harus nol');
+    if (kind==='REALLOCATION' && (selected.length<2 || net!==0 ||
+        selected.some(item=>item.unit.purchase_lot_id!==selected[0].unit.purchase_lot_id))) {
+        throw stock.conflict('Realokasi wajib satu lot dan total perubahan nol');
     }
-    const { rows: [header] } = await client.query(
-        'INSERT INTO stock_cost_adjustments (cost_kind, reason) VALUES ($1,$2) RETURNING id', [kind, reason.trim()]);
-    for (const item of selected) {
-        await client.query(
-            `INSERT INTO stock_cost_adjustment_items (adjustment_id,acquisition_id,affected_sale_item_id,delta_rp)
-             VALUES ($1,$2,$3,$4)`, [header.id, item.unit.acquisition_id, item.saleItemId, item.delta]);
-        if (!item.saleItemId) {
-            await client.query(`UPDATE ${stock.stockTable(item.itemType)} SET purchase_price = $2 WHERE id = $1`,
-                [item.itemId, item.target]);
-        }
-    }
-    return { adjustment_id: header.id, total_delta_rp: net };
+    const adjustmentId = await lots.journal(client,kind,reason.trim(),selected);
+    return { adjustment_id:adjustmentId,total_delta_rp:net };
 });
 
 const moveAccessory = write(async (client, req) => {
@@ -255,9 +236,11 @@ const moveAccessory = write(async (client, req) => {
         if (droneId === null) continue;
         const drone = await stock.getStock(client, 'Drone', droneId);
         if (drone.status !== 'Ready') throw stock.conflict('Drone sumber atau tujuan tidak tersedia');
+        if (droneId===toDrone) await lots.checkCompatibility(client,drone.model_id,accessory.accessory_id);
     }
-    await stock.packageOperation(client, 'EDIT', req.body.reason || 'Perubahan isi paket');
+    const op = await lots.beginEdit(client,fromDrone??toDrone,req.body.reason || 'Perubahan isi paket');
     await client.query('UPDATE accessory_items SET drone_id = $1 WHERE id = $2', [toDrone, accessoryId]);
+    await lots.finishEdit(client,op);
     return { accessory_item_id: accessoryId, drone_id: toDrone };
 });
 
@@ -320,13 +303,10 @@ async function getPackageHistory(req, res) {
     try {
         const droneId = stock.id(req.params.id);
         const { rows } = await db.query(
-            `SELECT operation.id, operation.kind, operation.occurred_at, operation.actor_ref, operation.reason,
-                    event.accessory_item_id, event.from_drone_id, event.to_drone_id, a.serial_number, c.name
-             FROM drone_package_events event JOIN drone_package_operations operation ON operation.id = event.operation_id
-             JOIN accessory_items a ON a.id = event.accessory_item_id
-             LEFT JOIN accessories c ON c.id = a.accessory_id
-             WHERE event.from_drone_id = $1 OR event.to_drone_id = $1
-             ORDER BY operation.occurred_at DESC, operation.id DESC, event.accessory_item_id`, [droneId]);
+            `SELECT * FROM v_drone_package_timeline
+             WHERE $1 IN (from_drone_id,to_drone_id,source_drone_id)
+                OR (drone_id=$1 AND (previous_name IS NOT NULL OR next_name IS NOT NULL))
+             ORDER BY occurred_at DESC,id DESC,accessory_item_id`,[droneId]);
         res.json(rows);
     } catch (error) {
         res.status(error.statusCode || 500).json({ error: error.message });
@@ -336,9 +316,28 @@ async function getPackageHistory(req, res) {
 async function getPackageSales(req, res) {
     try {
         const { start_date, end_date } = req.query;
+        if (req.query.group==='submodel' || req.query.group==='conversion') {
+            const {rows} = await db.query(
+                `SELECT coalesce(p.drone_model_id,d.model_id) drone_model_id,
+                     coalesce(max(p.model_name_at_sale),max(m.model_name)) model_name,
+                     p.drone_sub_model_id,p.sub_model_name_at_sale,
+                     CASE WHEN $3='conversion' THEN p.purchased_as END purchased_as,
+                     count(*)::int sold_units,count(*) FILTER(WHERE returned)::int returned_units,
+                     count(*) FILTER(WHERE NOT returned)::int net_units,
+                     count(package_key)::int captured_units,
+                     json_agg(json_build_object('id',sale_item_id,'drone_id',drone_id,'date',date))
+                         FILTER(WHERE drone_sub_model_id IS NULL) unverified
+                 FROM v_package_sales_performance p LEFT JOIN drones d ON d.id=p.drone_id
+                 LEFT JOIN drone_models m ON m.id=d.model_id
+                 WHERE ($1::date IS NULL OR p.date >= $1) AND ($2::date IS NULL OR p.date <= $2)
+                 GROUP BY 1,3,4,5 ORDER BY 1,net_units DESC,4`,
+                [start_date||null,end_date||null,req.query.group]);
+            return res.json(rows);
+        }
         const { rows } = await db.query(
             `SELECT coalesce(snapshot.drone_model_id, drone.model_id) AS drone_model_id,
                     coalesce(max(snapshot.model_name_at_sale), max(model.model_name), 'Model tidak diketahui') AS model_name,
+                    snapshot.drone_sub_model_id,snapshot.sub_model_name_at_sale,
                     snapshot.package_key, count(*)::int AS sold_units,
                     count(ret.original_sale_item_id)::int AS returned_units,
                     (count(*) - count(ret.original_sale_item_id))::int AS net_units,
@@ -351,7 +350,7 @@ async function getPackageSales(req, res) {
                  AND ret.stock_disposition <> 'MONEY_ONLY'
              WHERE line.item_type = 'Drone' AND t.type = 'SALE' AND t.status = 'SUCCESS'
                AND ($1::date IS NULL OR t.date >= $1) AND ($2::date IS NULL OR t.date <= $2)
-             GROUP BY coalesce(snapshot.drone_model_id, drone.model_id), snapshot.package_key
+             GROUP BY coalesce(snapshot.drone_model_id, drone.model_id), snapshot.package_key,snapshot.drone_sub_model_id,snapshot.sub_model_name_at_sale
              ORDER BY (snapshot.package_key IS NULL), net_units DESC, model_name, snapshot.package_key`,
             [start_date || null, end_date || null]);
         for (const row of rows) {
@@ -375,4 +374,65 @@ async function getPackageSales(req, res) {
     }
 }
 
-module.exports = { receivePurchase, refundSale, returnPurchase, adjustCost, moveAccessory, amendPendingSale, getPackageHistory, getPackageSales };
+const split = write(async (client,req)=>{
+    const drone = await stock.getStock(client,'Drone',stock.id(req.params.id));
+    if (!Array.isArray(req.body.items)) throw stock.conflict('Pilih aksesori bawaan');
+    const op = await lots.beginEdit(client,drone.id,req.body.reason || 'Pecah ke stok eceran');
+    const result = await lots.split(client,drone,req.body.items,op,true);
+    await lots.finishEdit(client,op);
+    return result;
+});
+
+const reverseSplit = write(async (client,req)=>lots.reverse(client,
+    await stock.getStock(client,'Drone',stock.id(req.params.id)),stock.id(req.body.accessory_item_id),
+    req.body.reason?.trim() || 'Batalkan salah input'));
+
+const confirmPackage = write(async (client,req)=>{
+    const params = [stock.id(req.body.id),stock.id(req.body.sub_model_id),req.body.reason];
+    const sale = req.body.scope==='SALE';
+    if (!sale && req.body.scope!=='PURCHASE') throw stock.conflict('Pilih pembelian atau penjualan');
+    const result = await client.query(sale ?
+        `INSERT INTO sale_package_snapshots(sale_drone_item_id,drone_model_id,drone_sub_model_id,
+            model_name_at_sale,verification_reason)
+         SELECT i.id,m.id,s.id,m.model_name,$3 FROM transaction_items i JOIN transactions t ON t.id=i.transaction_id
+         JOIN drone_sub_models s ON s.id=$2 JOIN drone_models m ON m.id=s.model_id
+         WHERE i.id=$1 AND i.item_type='Drone' AND t.type='SALE' AND t.status='SUCCESS'
+         ON CONFLICT(sale_drone_item_id) DO UPDATE SET drone_sub_model_id=excluded.drone_sub_model_id,
+            drone_model_id=excluded.drone_model_id,model_name_at_sale=excluded.model_name_at_sale,
+            sub_model_name_at_sale=excluded.sub_model_name_at_sale,verification_reason=$3
+         WHERE sale_package_snapshots.drone_sub_model_id IS NULL` :
+        `UPDATE purchase_lots l SET model_id=m.id,sub_model_id=s.id,model_name=m.model_name,
+            sub_model_name=s.name,verified_at=now(),verification_reason=$3
+         FROM drone_sub_models s JOIN drone_models m ON m.id=s.model_id
+         WHERE l.id=$1 AND s.id=$2 AND l.verified_at IS NULL
+           AND EXISTS(SELECT 1 FROM stock_acquisitions WHERE purchase_lot_id=l.id AND drone_id IS NOT NULL)`,params);
+    if (!result.rowCount) throw stock.conflict('Paket tidak ditemukan atau sudah dikonfirmasi');
+    return {confirmed:true};
+});
+
+async function purchaseLots(req,res) {
+    try {
+        const id = req.query.drone_id ? stock.id(req.query.drone_id) : null;
+        const {rows} = await db.query(
+            `SELECT p.*,d.drone_id,l.verified_at,body.effective_cost_rp AS body_rp,
+                CASE WHEN $1::int IS NOT NULL THEN (
+                    SELECT json_agg(json_build_object('kind',h.cost_kind,'reason',h.reason,'date',h.occurred_at,
+                        'sale_item_id',i.affected_sale_item_id,'before',i.before_rp,'after',i.after_rp,
+                        'accessory_id',a.accessory_item_id) ORDER BY h.id DESC,a.id)
+                    FROM stock_cost_adjustment_items i JOIN stock_cost_adjustments h ON h.id=i.adjustment_id
+                    JOIN stock_acquisitions a ON a.id=i.acquisition_id WHERE a.purchase_lot_id=p.id
+                ) END journal,
+                (SELECT json_agg(json_build_object('id',a.accessory_item_id,'name',c.name,
+                  'status',a.status,'cost',a.effective_cost_rp,'split',a.parent_acquisition_id IS NOT NULL,
+                  'drone_id',x.drone_id)) FROM v_stock_effective_cost a
+                  JOIN accessory_items x ON x.id=a.accessory_item_id JOIN accessories c ON c.id=x.accessory_id
+                  WHERE a.purchase_lot_id=p.id) components
+             FROM v_purchase_lot_profitability p JOIN purchase_lots l ON l.id=p.id
+             LEFT JOIN stock_acquisitions d ON d.purchase_lot_id=p.id AND d.drone_id IS NOT NULL
+             LEFT JOIN v_stock_effective_cost body ON body.id=d.id
+             WHERE ($1::int IS NULL OR d.drone_id=$1) AND d.superseded_at IS NULL ORDER BY p.id DESC`,[id]);
+        res.json(rows);
+    } catch(error) {res.status(error.statusCode||500).json({error:error.message});}
+}
+
+module.exports = { split,reverseSplit,confirmPackage,purchaseLots,receivePurchase, refundSale, returnPurchase, adjustCost, moveAccessory, amendPendingSale, getPackageHistory, getPackageSales };

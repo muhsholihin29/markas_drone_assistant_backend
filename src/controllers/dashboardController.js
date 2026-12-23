@@ -24,15 +24,15 @@ const getDashboardData = async (req, res) => {
           SELECT t.*,
              CASE WHEN t.type = 'SALE_REFUND' THEN -t.total_amount ELSE t.total_amount END AS signed_amount,
              CASE WHEN EXISTS (
-                 SELECT 1 FROM transaction_items i
-                 WHERE i.transaction_id = t.id AND i.cogs_status = 'UNKNOWN'
+                 SELECT 1 FROM v_effective_items i
+                 WHERE i.transaction_id = t.id AND i.effective_cogs IS NULL
              ) OR (t.status = 'PROCESS' AND EXISTS (
                  SELECT 1 FROM transaction_items i
                  WHERE i.transaction_id = t.id AND i.stock_acquisition_id IS NOT NULL
              )) THEN NULL
-             WHEN t.type = 'SALE_REFUND' THEN t.total_cogs - t.total_amount
-             ELSE t.total_amount - t.total_cogs END AS gross_profit
-          FROM transactions t
+             WHEN t.type = 'SALE_REFUND' THEN t.effective_cogs - t.total_amount
+             ELSE t.total_amount - t.effective_cogs END AS gross_profit
+          FROM v_effective_transactions t
           WHERE t.type IN ('SALE','SALE_REFUND') AND t.status IN ('SUCCESS','PROCESS')
             AND t.date >= date_trunc('month', CURRENT_DATE - INTERVAL '1 month')
             AND t.date < date_trunc('month', CURRENT_DATE) + INTERVAL '1 month'

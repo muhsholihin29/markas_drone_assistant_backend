@@ -79,12 +79,12 @@ const getTransactions = async (req, res) => {
                 ) as title,
                 t.date::text,
                 t.total_amount::float as amount,
-                CASE WHEN t.type = 'SALE' AND (t.status <> 'SUCCESS' OR EXISTS (SELECT 1 FROM transaction_items line WHERE line.transaction_id = t.id AND line.cogs_status = 'UNKNOWN')) THEN NULL ELSE (t.total_amount - t.total_cogs)::float END as profit,
+                CASE WHEN t.type = 'SALE' AND (t.status <> 'SUCCESS' OR EXISTS (SELECT 1 FROM v_effective_items line WHERE line.transaction_id = t.id AND line.effective_cogs IS NULL)) THEN NULL ELSE (t.total_amount - t.effective_cogs)::float END as profit,
                 t.notes,
                 t.platform,
                 t.type,
                 t.status as status
-            FROM transactions t
+            FROM v_effective_transactions t
             WHERE 1=1
         `;
 
@@ -273,9 +273,9 @@ const getTransactionDetails = async (req, res) => {
         // 1. Get main transaction data
         const trxQuery = `
             SELECT 
-                t.id, t.date::text as date, t.total_amount, t.total_cogs, 
+                t.id, t.date::text as date, t.total_amount, t.total_cogs AS original_cogs,t.effective_cogs AS total_cogs,
                 t.notes, t.platform, t.type, t.status
-            FROM transactions t
+            FROM v_effective_transactions t
             WHERE t.id = $1
         `;
         const trxRes = await db.query(trxQuery, [id]);
@@ -293,16 +293,18 @@ const getTransactionDetails = async (req, res) => {
                 ti.item_type,
                 ti.item_id,
                 ti.price,
-                ti.cogs, ti.cogs_status, ti.stock_acquisition_id, ti.package_drone_id,
+                ti.cogs AS original_cogs,ti.effective_cogs AS cogs,
+                CASE WHEN ti.effective_cogs IS NOT NULL THEN 'KNOWN' ELSE ti.cogs_status END cogs_status,
+                s.sub_model_name_at_sale, ti.stock_acquisition_id, ti.package_drone_id,
                 CASE 
-                    WHEN ti.item_type = 'Drone' THEN dm.model_name
+                    WHEN ti.item_type = 'Drone' THEN coalesce(s.sub_model_name_at_sale,s.model_name_at_sale,dm.model_name)
                     WHEN ti.item_type = 'Accessory' THEN acc.name
                 END as item_name,
                 CASE 
                     WHEN ti.item_type = 'Drone' THEN d.serial_number
                     WHEN ti.item_type = 'Accessory' THEN ai.serial_number
                 END as serial_number
-            FROM transaction_items ti
+            FROM v_effective_items ti LEFT JOIN sale_package_snapshots s ON s.sale_drone_item_id=ti.id
             LEFT JOIN drones d ON ti.item_id = d.id AND ti.item_type = 'Drone'
             LEFT JOIN drone_models dm ON d.model_id = dm.id
             LEFT JOIN accessory_items ai ON ti.item_id = ai.id AND ti.item_type = 'Accessory'
