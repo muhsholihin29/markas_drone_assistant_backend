@@ -394,6 +394,45 @@ test('alur Combo pada PostgreSQL lokal terisolasi', { skip: process.env.COMBO_PG
         assert.equal(returnedRetro.status,201,JSON.stringify(returnedRetro.data));
         assert.equal((await db.query('SELECT total_cogs FROM transactions WHERE id=$1',[returnedRetro.data.transaction_id])).rows[0].total_cogs,7000000);
 
+        // Two identical legacy purchases must be isolated by transaction and stock ID.
+        await db.query(`
+            INSERT INTO accessory_items (id, accessory_id, purchase_price, status)
+                VALUES (7007, 1, 3140344, 'Ready'), (7070, 1, 3140344, 'Ready');
+            INSERT INTO transactions (id, type, date, total_amount, status)
+                VALUES (4276, 'PURCHASE', '2025-06-06', 3140344, 'SUCCESS'),
+                       (4564, 'PURCHASE', '2025-06-06', 3140344, 'SUCCESS');
+            INSERT INTO transaction_items (id, transaction_id, item_type, item_id, price)
+                VALUES (4276, 4276, 'Accessory', 7007, 3140344), (4546, 4564, 'Accessory', 7070, 3140344);
+            INSERT INTO stock_acquisitions (accessory_item_id, purchase_item_id, original_cost_rp, cost_source, received_at)
+                VALUES (7007, 4276, 3140344, 'PURCHASE', now()), (7070, 4546, 3140344, 'PURCHASE', now());
+        `);
+        const cancelPath = '/transactions/4564/cancel-purchase';
+        const cancellation = {
+            purchase_item_id: 4546, accessory_item_id: 7070, reason: 'Input ganda transaksi #4276',
+            request_id: '1595e43d-3787-4563-90a9-51d075540564'
+        };
+        assert.equal((await call('POST', cancelPath, { ...cancellation, accessory_item_id: 7007 })).status, 409);
+        assert.equal((await call('GET', '/transactions/4564')).data.transaction.status, 'SUCCESS');
+        await db.query(`
+            INSERT INTO stock_reservations (sale_transaction_id, acquisition_id)
+            SELECT $1, id FROM stock_acquisitions WHERE accessory_item_id = 7070
+        `, [saleId]);
+        assert.equal((await call('POST', cancelPath, cancellation)).status, 409);
+        await db.query('DELETE FROM stock_reservations WHERE sale_transaction_id = $1', [saleId]);
+        const cancelled = await call('POST', cancelPath, cancellation);
+        assert.equal(cancelled.status, 201, JSON.stringify(cancelled.data));
+        assert.deepEqual(await call('POST', cancelPath, cancellation), cancelled);
+        assert.deepEqual((await db.query(
+            'SELECT id, status FROM accessory_items WHERE id IN (7007, 7070) ORDER BY id'
+        )).rows, [{ id: 7007, status: 'Ready' }, { id: 7070, status: 'Voided' }]);
+        assert.deepEqual((await db.query(`
+            SELECT accessory_item_id FROM v_stock_effective_cost WHERE accessory_item_id IN (7007, 7070)
+        `)).rows, [{ accessory_item_id: 7007 }]);
+        const purchases = (await call('GET', '/transactions?type=PURCHASE&month=6&year=2025')).data;
+        assert.equal(purchases.summary.total_amount, 3140344);
+        assert.equal(purchases.transactions.find(row => row.id === 4276).status, 'SUCCESS');
+        assert.equal(purchases.transactions.find(row => row.id === 4564).status, 'CANCELLED');
+        assert.match((await call('GET', '/transactions/4564')).data.transaction.notes, /Input ganda transaksi #4276/);
 
 
 

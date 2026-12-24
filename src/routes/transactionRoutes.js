@@ -6,6 +6,7 @@ const combo = require('../controllers/comboStockController');
 router.get('/package-sales', combo.getPackageSales);
 router.post('/:id/sale-refunds', combo.refundSale);
 router.post('/:id/purchase-returns', combo.returnPurchase);
+router.post('/:id/cancel-purchase', combo.cancelPurchase);
 router.post('/:id/receive-stock', combo.receivePurchase);
 router.post('/:id/amend-pending-sale', combo.amendPendingSale);
 

@@ -148,6 +148,67 @@ const refundSale = write(async (client, req) => {
     return { transaction_id: refund.id, refund_amount_rp: total };
 });
 
+const cancelPurchase = write(async (client, req) => {
+    const transactionId = stock.id(req.params.id);
+    const purchaseItemId = stock.id(req.body.purchase_item_id, 'ID baris pembelian');
+    const accessoryId = stock.id(req.body.accessory_item_id, 'ID stok aksesori');
+    const reason = typeof req.body.reason === 'string' ? req.body.reason.trim() : '';
+    if (!reason || reason.length > 500) throw stock.conflict('Isi alasan pembatalan (maksimal 500 karakter)');
+
+    const { rows: [purchase] } = await client.query(
+        'SELECT type, status FROM transactions WHERE id = $1 FOR UPDATE', [transactionId]);
+    if (purchase?.type !== 'PURCHASE' || !['SUCCESS', 'PROCESS'].includes(purchase.status)) {
+        throw stock.conflict('Pembelian aktif tidak ditemukan');
+    }
+
+    const { rows: lines } = await client.query(
+        'SELECT id, item_type, item_id, quantity FROM transaction_items WHERE transaction_id = $1',
+        [transactionId]);
+    const [line] = lines;
+    if (lines.length !== 1 || line.item_type !== 'Accessory' || line.quantity !== 1) {
+        throw stock.conflict('Pembatalan tersedia untuk pembelian satu aksesori eceran');
+    }
+    if (line.id !== purchaseItemId || line.item_id !== accessoryId) {
+        throw stock.conflict('Stok tidak cocok dengan pembelian yang dikonfirmasi');
+    }
+
+    const item = await stock.getStock(client, 'Accessory', accessoryId);
+    if (item.drone_id !== null || !['Ready', 'Inbound'].includes(item.status) || !item.acquisition_id) {
+        throw stock.conflict('Stok harus eceran, siap jual atau belum diterima, dan memiliki riwayat pembelian');
+    }
+
+    const { rowCount: eligible } = await client.query(
+        `SELECT 1
+         FROM stock_acquisitions a
+         JOIN purchase_lots lot ON lot.id = a.purchase_lot_id
+         WHERE a.id = $1 AND a.purchase_item_id = $2 AND lot.purchase_transaction_id = $3
+           AND a.combo_id IS NULL AND a.parent_acquisition_id IS NULL
+           AND NOT EXISTS (
+               SELECT 1 FROM stock_acquisitions other
+               WHERE other.id <> a.id AND (
+                   other.purchase_lot_id = a.purchase_lot_id OR other.accessory_item_id = $4
+               )
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM transaction_items other WHERE other.id <> $2 AND (
+                   other.stock_acquisition_id = a.id OR (other.item_type = 'Accessory' AND other.item_id = $4)
+               )
+           )
+           AND NOT EXISTS (SELECT 1 FROM stock_reservations WHERE acquisition_id = a.id)
+           AND NOT EXISTS (SELECT 1 FROM stock_cost_adjustment_items WHERE acquisition_id = a.id)
+           AND NOT EXISTS (SELECT 1 FROM drone_package_events WHERE accessory_item_id = $4)`,
+        [item.acquisition_id, purchaseItemId, transactionId, accessoryId]);
+    if (!eligible) throw stock.conflict('Stok memiliki riwayat terkait yang perlu diperiksa sebelum pembatalan');
+
+    await client.query("UPDATE accessory_items SET status = 'Voided' WHERE id = $1", [accessoryId]);
+    await client.query('UPDATE stock_acquisitions SET superseded_at = now() WHERE id = $1', [item.acquisition_id]);
+    await client.query(
+        `UPDATE transactions SET status = 'CANCELLED',
+            notes = concat_ws(E'\\n', nullif(notes, ''), 'Pembatalan salah input: ' || $2::text)
+         WHERE id = $1`, [transactionId, reason]);
+    return { transaction_id: transactionId, accessory_item_id: accessoryId, status: 'CANCELLED' };
+});
+
 const returnPurchase = write(async (client, req) => {
     const purchaseId = stock.id(req.params.id);
     const selected = req.body.items;
@@ -435,4 +496,4 @@ async function purchaseLots(req,res) {
     } catch(error) {res.status(error.statusCode||500).json({error:error.message});}
 }
 
-module.exports = { split,reverseSplit,confirmPackage,purchaseLots,receivePurchase, refundSale, returnPurchase, adjustCost, moveAccessory, amendPendingSale, getPackageHistory, getPackageSales };
+module.exports = { split,reverseSplit,confirmPackage,purchaseLots,receivePurchase, refundSale, cancelPurchase, returnPurchase, adjustCost, moveAccessory, amendPendingSale, getPackageHistory, getPackageSales };
