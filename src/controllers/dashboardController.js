@@ -114,10 +114,36 @@ const getDashboardData = async (req, res) => {
         FROM repair_aged
       `),
 
-            // 4. Stock Card: Accessory Value
+            // 4. Stock Card and Aging Analytics: Ready accessories
             db.query(`
-        SELECT COUNT(id) as total_count, COALESCE(SUM(purchase_price), 0) as total_value
-        FROM accessory_items WHERE status = 'Ready'
+        WITH accessory_aged AS (
+          SELECT
+            ai.id,
+            a.name AS model_name,
+            COALESCE(ai.purchase_price, 0) AS purchase_price,
+            COALESCE(ai.est_sell_price, a.default_est_sell_price, 0) AS est_sell_price,
+            GREATEST(0, CURRENT_DATE - COALESCE(ai.purchase_date, ai.created_at::date)) AS aging_days
+          FROM accessory_items ai
+          JOIN accessories a ON a.id = ai.accessory_id
+          WHERE ai.status = 'Ready' AND ai.drone_id IS NULL
+        )
+        SELECT
+          COUNT(*)::int AS total_count,
+          COALESCE(SUM(purchase_price), 0) AS total_value,
+          COUNT(*) FILTER (WHERE aging_days <= 90)::int AS fresh_count,
+          COALESCE(SUM(purchase_price) FILTER (WHERE aging_days <= 90), 0) AS fresh_value,
+          COUNT(*) FILTER (WHERE aging_days BETWEEN 91 AND 180)::int AS watch_count,
+          COALESCE(SUM(purchase_price) FILTER (WHERE aging_days BETWEEN 91 AND 180), 0) AS watch_value,
+          COUNT(*) FILTER (WHERE aging_days BETWEEN 181 AND 365)::int AS critical_count,
+          COALESCE(SUM(purchase_price) FILTER (WHERE aging_days BETWEEN 181 AND 365), 0) AS critical_value,
+          COUNT(*) FILTER (WHERE aging_days > 365)::int AS dead_count,
+          COALESCE(SUM(purchase_price) FILTER (WHERE aging_days > 365), 0) AS dead_value,
+          COALESCE(
+            json_agg(accessory_aged ORDER BY aging_days DESC, purchase_price DESC, id)
+              FILTER (WHERE aging_days > 90),
+            '[]'::json
+          ) AS aging_items
+        FROM accessory_aged
       `),
 
             // 5. Analytics: Top Selling Models
@@ -357,6 +383,17 @@ const getDashboardData = async (req, res) => {
 
         const parseNum = (val) => Number(val) || 0;
 
+        const agingBreakdown = (row) => ({
+            fresh_count: parseNum(row.fresh_count),
+            fresh_value: parseNum(row.fresh_value),
+            watch_count: parseNum(row.watch_count),
+            watch_value: parseNum(row.watch_value),
+            critical_count: parseNum(row.critical_count),
+            critical_value: parseNum(row.critical_value),
+            dead_count: parseNum(row.dead_count),
+            dead_value: parseNum(row.dead_value)
+        });
+
         const formatIdrCompact = (val) => {
             if (val >= 1000000) return `Rp ${(val / 1000000).toFixed(1).replace('.', ',')} jt`;
             if (val >= 1000) return `Rp ${Math.round(val / 1000)} rb`;
@@ -492,6 +529,29 @@ const getDashboardData = async (req, res) => {
             };
         });
 
+        const accessoryRow = accessoryResult.rows[0];
+        const accessoryAgingData = accessoryRow.aging_items.map(row => {
+            const agingDays = row.aging_days;
+            const tier = agingDays > 365 ? 'DEAD' : agingDays > 180 ? 'CRITICAL' : 'WATCH';
+            const guidance = {
+                DEAD: { badge: '>1 Thn (Mati)', hint: 'Cek harga pasar untuk likuidasi atau bundel dengan barang yang kompatibel' },
+                CRITICAL: { badge: '6-12 Bln', hint: 'Evaluasi harga jual mendekati HPP atau tawarkan paket bundling' },
+                WATCH: { badge: '3-6 Bln', hint: 'Perbarui iklan dan cantumkan model drone yang kompatibel' }
+            }[tier];
+
+            return {
+                stock_item_id: row.id,
+                model_name: row.model_name,
+                current_stock: 1,
+                days_since_last_sale: agingDays,
+                aging_tier: tier,
+                status_badge: guidance.badge,
+                purchase_price: row.purchase_price,
+                est_sell_price: row.est_sell_price,
+                action_hint: guidance.hint
+            };
+        });
+
         const alerts = [];
         if (alertsReadyResult.rows.length > 0) {
             const r = alertsReadyResult.rows[0];
@@ -599,16 +659,7 @@ const getDashboardData = async (req, res) => {
                     total_count: parseNum(readyRow.total_count),
                     potential_sell_value: 0,
                     potential_profit: 0,
-                    aging_breakdown: {
-                        fresh_count: parseNum(readyRow.fresh_count),
-                        fresh_value: parseNum(readyRow.fresh_value),
-                        watch_count: parseNum(readyRow.watch_count),
-                        watch_value: parseNum(readyRow.watch_value),
-                        critical_count: parseNum(readyRow.critical_count),
-                        critical_value: parseNum(readyRow.critical_value),
-                        dead_count: parseNum(readyRow.dead_count),
-                        dead_value: parseNum(readyRow.dead_value)
-                    }
+                    aging_breakdown: agingBreakdown(readyRow)
                 },
                 {
                     title: "Repair Stock",
@@ -617,23 +668,15 @@ const getDashboardData = async (req, res) => {
                     potential_sell_value: parseNum(repairRow.potential_sell_value),
                     potential_profit: parseNum(repairRow.potential_profit),
                     overdue_repair_count: parseNum(repairRow.overdue_repair_count),
-                    aging_breakdown: {
-                        fresh_count: parseNum(repairRow.fresh_count),
-                        fresh_value: parseNum(repairRow.fresh_value),
-                        watch_count: parseNum(repairRow.watch_count),
-                        watch_value: parseNum(repairRow.watch_value),
-                        critical_count: parseNum(repairRow.critical_count),
-                        critical_value: parseNum(repairRow.critical_value),
-                        dead_count: parseNum(repairRow.dead_count),
-                        dead_value: parseNum(repairRow.dead_value)
-                    }
+                    aging_breakdown: agingBreakdown(repairRow)
                 },
                 {
                     title: "Accessory Value",
-                    total_monetary_value: parseNum(accessoryResult.rows[0].total_value),
-                    total_count: parseNum(accessoryResult.rows[0].total_count),
+                    total_monetary_value: parseNum(accessoryRow.total_value),
+                    total_count: parseNum(accessoryRow.total_count),
                     potential_sell_value: 0,
-                    potential_profit: 0
+                    potential_profit: 0,
+                    aging_breakdown: agingBreakdown(accessoryRow)
                 }
             ],
             business_wallet: {
@@ -670,7 +713,8 @@ const getDashboardData = async (req, res) => {
                     card_type: "list_aging",
                     title: "Kesehatan Umur Stok & Likuidasi",
                     description: "Unit Ready mengendap > 3 bulan (Pantau, Kritis, & Stok Mati)",
-                    data: slowMovingData
+                    data: slowMovingData,
+                    accessory_data: accessoryAgingData
                 }
             ],
             alerts: alerts,

@@ -22,6 +22,7 @@ const getStockItems = async (req, res) => {
                     d.notes,
                 d.created_at,
                 to_char(d.purchase_date, 'YYYY-MM-DD') as purchase_date,
+                NULL::text AS stock_age_date,
                 d.sub_model_id,d.model_id,
 
                 -- COALESCE tetap sama, tapi isinya sekarang berupa array object
@@ -59,6 +60,7 @@ const getStockItems = async (req, res) => {
                     ai.notes,
                 ai.created_at,
                 to_char(ai.purchase_date, 'YYYY-MM-DD'),
+                to_char(COALESCE(ai.purchase_date, ai.created_at::date), 'YYYY-MM-DD'),
                 NULL::int as sub_model_id,ai.accessory_id AS model_id,
 
                 COALESCE(img.image_urls, '[]')
