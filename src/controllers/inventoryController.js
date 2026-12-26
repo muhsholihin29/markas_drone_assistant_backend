@@ -1,4 +1,5 @@
 const syncMarketplaceLinks = require('../services/syncMarketplaceLinks');
+const stockPriceTimeline = require('../services/stockPriceTimeline');
 const combo = require('../services/comboStock');
 const lots = require('../services/purchaseLots');
 const db = require('../config/db');
@@ -789,6 +790,10 @@ const getStockDetail = async (req, res) => {
 
         const fullData = {
             ...itemData,
+            price_history: await stockPriceTimeline(client,trxItemType,id).catch(err => {
+                console.error('Stock price history unavailable:', err.message);
+                return null;
+            }),
             acquisition: origin ?? null,
             bundle_items: bundleItems,
             marketplace_links: typeof itemData.marketplace_links === 'string'

@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const {Client} = require('pg');
 const {save,list,history} = require('../src/controllers/priceMonitorController');
 const db = require('../src/config/db');
+const timeline = require('../src/services/stockPriceTimeline');
 
 test('margin floor, review calendar, history, stale decisions and price overrides',
     {skip: !process.env.PRICE_TEST_PORT}, async t => {
@@ -70,6 +71,20 @@ test('margin floor, review calendar, history, stale decisions and price override
         await history({body:edit},response);
         assert.deepEqual(response.data.items.map(r=>r.decision),['REPRICE','HOLD']);
         assert.equal(response.data.items[1].reason,'Sulit kulakan');
+        await c.query(`ALTER TABLE drones ADD COLUMN condition_score int DEFAULT 5;
+            ALTER TABLE accessory_items ADD COLUMN condition_score int DEFAULT 5;
+            CREATE TABLE market_drones(id int,drone_model_id int,sub_model_id int,condition_score int);
+            CREATE TABLE market_accessories(id int,accessory_id int,condition_score int);
+            CREATE TABLE market_items(id int,status text,created_at date,price numeric);
+            INSERT INTO market_drones VALUES(9,1,1,5);
+            INSERT INTO market_items VALUES(9,'Active',current_date,12900000);`);
+        const data = await timeline(c,'Drone',1);
+        assert.equal(data.periods[0].previous,13000000);
+        assert.equal(data.periods[0].price,12000000);
+        assert.equal(data.floors['1'],12500000);
+        assert.equal(data.median,12900000);
+        assert.equal(data.reviews.length,2);
+        assert.equal((await timeline(c,'Accessory',1)).periods.length,1);
         await assert.rejects(save(c,{...await read(),decision:'HOLD',reason:'Risk',days:30}),{httpCode:400});
         await c.query("UPDATE drones SET status='Sold'");
         assert.deepEqual((await c.query("SELECT kind FROM price_monitor")).rows,[{kind:'Accessory'}]);
