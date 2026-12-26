@@ -1,4 +1,5 @@
 const db = require('../config/db');
+const {addCompetitorAlerts} = require('../services/competitorAlerts');
 
 function check(condition, message, code = 400) {
     if (!condition) throw Object.assign(new Error(message), {httpCode:code});
@@ -29,6 +30,12 @@ const list = respond(async () => {
         proceeds,profit,floor_price,due::text,status,version,last_decision,last_reason
         FROM price_monitor ORDER BY CASE status WHEN 'RISK' THEN 1 WHEN 'REVIEW' THEN 2
         WHEN 'OPTIMIZE' THEN 3 ELSE 4 END,due NULLS LAST,name,item_id,listing_id`);
+    try {
+        await addCompetitorAlerts(db,rows);
+    } catch (err) {
+        console.error('Competitor data unavailable',err.message);
+        return {items:rows,competitor_unavailable:true};
+    }
     return {items:rows};
 });
 

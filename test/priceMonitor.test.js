@@ -5,6 +5,19 @@ const {Client} = require('pg');
 const {save,list,history} = require('../src/controllers/priceMonitorController');
 const db = require('../src/config/db');
 const timeline = require('../src/services/stockPriceTimeline');
+const {signal} = require('../src/services/competitorAlerts');
+
+test('competitor threshold, observation, risk and explicit HOLD',()=>{
+    const item={listing_id:1,proceeds:100,floor_price:90,status:'REVIEW'};
+    const ref={samples:3,median:108,prior_samples:2,prior:140};
+    assert.equal(signal(item,ref).type,'UPSIDE');
+    assert.equal(signal(item,{...ref,prior_samples:3}).type,'DROP');
+    assert.equal(signal(item,{...ref,median:92}).type,'PREMIUM');
+    assert.equal(signal(item,{...ref,samples:2}),null);
+    assert.equal(signal({...item,status:'RISK'},ref),null);
+    assert.equal(signal({...item,status:'HOLD',last_decision:'HOLD'},ref),null);
+    assert.equal(signal({...item,status:'HOLD'},{...ref,median:80}),null);
+});
 
 test('margin floor, review calendar, history, stale decisions and price overrides',
     {skip: !process.env.PRICE_TEST_PORT}, async t => {
@@ -44,7 +57,18 @@ test('margin floor, review calendar, history, stale decisions and price override
             await c.query(sql.replace('BEGIN;','').replace('COMMIT;',''));
         }
         assert.equal((await read()).status,'HOLD');
+        await c.query(`ALTER TABLE drones ADD COLUMN condition_score int DEFAULT 5, ADD COLUMN condition text DEFAULT 'Bekas';
+            ALTER TABLE accessory_items ADD COLUMN condition_score int DEFAULT 5, ADD COLUMN condition text DEFAULT 'Bekas';
+            CREATE TABLE market_drones(id int,drone_model_id int,sub_model_id int,condition_score int,condition text DEFAULT 'Bekas');
+            CREATE TABLE market_accessories(id int,accessory_id int,condition_score int,condition text);
+            CREATE TABLE market_items(id int,status text,created_at date,price numeric,author_id text,link text,source_platform text DEFAULT 'Facebook Group');
+            INSERT INTO market_drones SELECT i,1,1,5,'Bekas' FROM generate_series(1,6) i;
+            INSERT INTO market_items SELECT i,'Active',current_date,14000000,least(i,3)::text,'link'||i,'Facebook Group'
+              FROM generate_series(1,6) i;
+            UPDATE market_drones SET condition='Baru' WHERE id=5;
+            UPDATE market_items SET author_id='owner',link='url' WHERE id=6;`);
         await list({},response);
+        assert.equal(response.data.items.find(r=>r.kind==='Drone').competitor.samples,3);
         assert.equal(response.data.items.length,3);
         assert.equal(response.data.items.find(r=>r.kind==='Bundle').cost,10000010);
         await c.query(`UPDATE estimated_sell_price_history SET effective_from=now()-interval '60 days';
@@ -71,11 +95,7 @@ test('margin floor, review calendar, history, stale decisions and price override
         await history({body:edit},response);
         assert.deepEqual(response.data.items.map(r=>r.decision),['REPRICE','HOLD']);
         assert.equal(response.data.items[1].reason,'Sulit kulakan');
-        await c.query(`ALTER TABLE drones ADD COLUMN condition_score int DEFAULT 5;
-            ALTER TABLE accessory_items ADD COLUMN condition_score int DEFAULT 5;
-            CREATE TABLE market_drones(id int,drone_model_id int,sub_model_id int,condition_score int);
-            CREATE TABLE market_accessories(id int,accessory_id int,condition_score int);
-            CREATE TABLE market_items(id int,status text,created_at date,price numeric);
+        await c.query(`UPDATE market_items SET status='Sold';
             INSERT INTO market_drones VALUES(9,1,1,5);
             INSERT INTO market_items VALUES(9,'Active',current_date,12900000);`);
         const data = await timeline(c,'Drone',1);
