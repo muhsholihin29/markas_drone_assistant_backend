@@ -1,3 +1,4 @@
+const syncMarketplaceLinks = require('../services/syncMarketplaceLinks');
 const db = require('../config/db');
 
 exports.getBundlePresets = async (req, res) => {
@@ -311,7 +312,6 @@ exports.updateBundlePreset = async (req, res) => {
         await client.query(updatePresetQuery, [name, base_item_type, base_item_id, id]);
         
         await client.query('DELETE FROM bundle_preset_items WHERE bundle_id = $1', [id]);
-        await client.query('DELETE FROM bundle_marketplace_links WHERE bundle_id = $1', [id]);
         
         if (items && items.length > 0) {
             const itemValues = [];
@@ -329,22 +329,7 @@ exports.updateBundlePreset = async (req, res) => {
             await client.query(insertItemsQuery, itemValues);
         }
         
-        if (marketplaces && marketplaces.length > 0) {
-            const mpValues = [];
-            const mpSqlArr = [];
-            let mpParamOffset = 1;
-            for (const mp of marketplaces) {
-                mpSqlArr.push(`($${mpParamOffset}, $${mpParamOffset+1}, $${mpParamOffset+2}, $${mpParamOffset+3}, $${mpParamOffset+4}, $${mpParamOffset+5}, $${mpParamOffset+6})`);
-                mpValues.push(id, mp.platform, "label" in mp ? mp.label : null, mp.url, mp.platform_price, mp.admin_fee_pct || 0, mp.flat_fee || 0);
-                mpParamOffset += 7;
-            }
-            const insertMpQuery = `
-                INSERT INTO bundle_marketplace_links (bundle_id, platform, label, url, platform_price, admin_fee_pct, flat_fee)
-                VALUES ${mpSqlArr.join(', ')}
-            `;
-            await client.query(insertMpQuery, mpValues);
-        }
-        
+        await syncMarketplaceLinks(client, 'Bundle', id, marketplaces);
         await client.query('COMMIT');
         res.status(200).json({ status: 'success', message: 'Bundle updated successfully' });
     } catch (error) {

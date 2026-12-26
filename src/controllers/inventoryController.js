@@ -1,3 +1,4 @@
+const syncMarketplaceLinks = require('../services/syncMarketplaceLinks');
 const combo = require('../services/comboStock');
 const lots = require('../services/purchaseLots');
 const db = require('../config/db');
@@ -306,37 +307,6 @@ const createStock = async (req, res) => {
 
         await combo.recordPurchase(client, transactionId, { received, weights });
 
-        // --- DI DALAM createStock ---
-
-// Parsing data String JSON dari req.body
-        let mpLinks = [];
-        if (req.body.marketplace_links) {
-            try {
-                mpLinks = JSON.parse(marketplace_links);
-            } catch (e) {
-                console.error("Gagal parsing marketplace_links:", e);
-            }
-        }
-
-// Looping dan Insert ke tabel marketplace_links
-        if (mpLinks.length > 0) {
-            for (const link of mpLinks) {
-                await client.query(`
-            INSERT INTO marketplace_links 
-            (item_type, item_id, platform, url, platform_price, admin_fee_pct, flat_fee)
-            VALUES ($1, $2, $3, $4, $5, $6, $7)
-        `, [
-                    type, // 'Drone' atau 'Accessory' (Disesuaikan dengan variabel Anda)
-                    itemId, // ID barang yang baru saja dibuat
-                    link.platform,
-                    link.url,
-                    link.platform_price || null, // Null jika harga tidak diisi
-                    link.admin_fee_pct || 0,
-                    link.flat_fee || 0
-                ]);
-            }
-        }
-
         const response = { message: 'Stok dan Transaksi Pembelian berhasil disimpan', id: itemId };
         await combo.saveCommand(client, 'ACQUIRE', req.body.request_id, req.body, response);
         await client.query('COMMIT');
@@ -530,42 +500,7 @@ const updateStock = async (req, res) => {
             }
         }
 
-        // Parsing data String JSON dari req.body
-        let mpLinks = [];
-        if (marketplace_links) {
-            try {
-                mpLinks = JSON.parse(marketplace_links);
-            } catch (e) {
-                console.error("Gagal parsing marketplace_links:", e);
-            }
-        }
-
-        // 1. HAPUS SEMUA LINK LAMA (Berdasarkan item_id dan item_type)
-// Ini menjamin link yang dihapus oleh user di aplikasi Flutter benar-benar lenyap dari DB
-        await client.query(`
-    DELETE FROM marketplace_links 
-    WHERE item_type = $1 AND item_id = $2
-`, [type, id]); // Sesuaikan nama variabel tipe dan ID Anda
-
-// 2. INSERT ULANG SEMUA LINK DARI REQUEST FLUTTER
-// Array dari Flutter sudah merepresentasikan state/kondisi terbaru yang diinginkan user
-        if (mpLinks.length > 0) {
-            for (const link of mpLinks) {
-                await client.query(`
-            INSERT INTO marketplace_links 
-            (item_type, item_id, platform, url, platform_price, admin_fee_pct, flat_fee)
-            VALUES ($1, $2, $3, $4, $5, $6, $7)
-        `, [
-                    type,
-                    id,
-                    link.platform,
-                    link.url,
-                    link.platform_price || null,
-                    link.admin_fee_pct || 0,
-                    link.flat_fee || 0
-                ]);
-            }
-        }
+        await syncMarketplaceLinks(client, type, id, marketplace_links);
         if (existing.status === 'Repair' && status === 'Ready') {
             await client.query(
                 `UPDATE sale_refund_items r SET restocked_at = now()
