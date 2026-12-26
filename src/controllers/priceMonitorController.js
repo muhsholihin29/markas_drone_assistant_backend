@@ -112,4 +112,7 @@ const update = respond(async req => {
     }
 });
 
-module.exports = {list,history,update,save};
+const {snapshotSql} = require('../services/opportunitySnapshot');
+const opportunities = respond(async () => (await db.query(snapshotSql)).rows[0]);
+
+module.exports = {list,history,update,save,opportunities};

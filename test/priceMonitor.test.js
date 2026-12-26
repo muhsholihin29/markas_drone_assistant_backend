@@ -6,6 +6,7 @@ const {save,list,history} = require('../src/controllers/priceMonitorController')
 const db = require('../src/config/db');
 const timeline = require('../src/services/stockPriceTimeline');
 const {signal} = require('../src/services/competitorAlerts');
+const {snapshotSql}=require('../src/services/opportunitySnapshot');
 
 test('competitor threshold, observation, risk and explicit HOLD',()=>{
     const item={listing_id:1,proceeds:100,floor_price:90,status:'REVIEW'};
@@ -105,6 +106,18 @@ test('margin floor, review calendar, history, stale decisions and price override
         assert.equal(data.median,12900000);
         assert.equal(data.reviews.length,2);
         assert.equal((await timeline(c,'Accessory',1)).periods.length,1);
+        await c.query(`CREATE TABLE transactions(type text,status text,total_amount numeric);
+            INSERT INTO transactions VALUES ('CAPITAL_INJECTION','SUCCESS',1000),('PURCHASE','PROCESS',300),
+              ('SALE','PROCESS',500),('SALE_REFUND','SUCCESS',75),('PURCHASE_RETURN','SUCCESS',25);
+            ALTER TABLE market_items ADD COLUMN title text, ADD COLUMN item_type text;
+            CREATE TABLE market_analysis(id int, market_item_id int, created_at timestamp, fair_price numeric,buy_recommendation text);
+            UPDATE market_items SET link='https://example.com/deal9',title='Mini',created_at=current_date WHERE id=9;
+            INSERT INTO market_analysis VALUES (1,9,now()-interval '1 day',1,'PASS'),(2,9,now(),14500000,'BUY'),
+                (3,1,now(),14500000,'BUY');`);
+        const snapshot=(await c.query(snapshotSql)).rows[0];
+        assert.equal(snapshot.cash_available,650);
+        assert.equal(snapshot.pending_cash,500);
+        assert.deepEqual(snapshot.deals.map(d=>d.id),[9]);
         await assert.rejects(save(c,{...await read(),decision:'HOLD',reason:'Risk',days:30}),{httpCode:400});
         await c.query("UPDATE drones SET status='Sold'");
         assert.deepEqual((await c.query("SELECT kind FROM price_monitor")).rows,[{kind:'Accessory'}]);

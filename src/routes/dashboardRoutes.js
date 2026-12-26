@@ -7,6 +7,7 @@ const monitor = require('../controllers/priceMonitorController');
 // Definisi Route: GET /dashboard
 router.get('/', dashboardController.getDashboardData);
 router.get('/prices', monitor.list);
+router.get('/prices/opportunities', monitor.opportunities);
 router.post('/prices/history', monitor.history);
 router.post('/prices', monitor.update);
 

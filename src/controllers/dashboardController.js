@@ -1,3 +1,4 @@
+const {walletSql} = require('../services/opportunitySnapshot');
 // src/controllers/dashboardController.js
 const db = require('../config/db');
 const estimatedProfit = require('../services/estimatedProfit');
@@ -275,27 +276,7 @@ const getDashboardData = async (req, res) => {
       `),
 
             // 11. Business Wallet (Liquid Cash Available vs Pending Escrow PROCESS)
-            db.query(`
-        SELECT
-          COALESCE(SUM(CASE
-            WHEN type IN ('SALE', 'CAPITAL_INJECTION', 'LOAN_TAKEN', 'REFUND', 'PURCHASE_RETURN') AND status = 'SUCCESS' THEN ABS(total_amount)
-            WHEN type IN ('PURCHASE', 'LOAN_REPAYMENT', 'REPAIR', 'PRIVE', 'SALE_REFUND') AND status IN ('SUCCESS', 'PROCESS') THEN -ABS(total_amount)
-            ELSE 0
-          END), 0)::numeric AS cash_available,
-          COALESCE(SUM(CASE
-            WHEN type IN ('SALE', 'REFUND') AND status = 'PROCESS' THEN ABS(total_amount)
-            ELSE 0
-          END), 0)::numeric AS pending_cash,
-          COUNT(CASE
-            WHEN type IN ('SALE', 'REFUND') AND status = 'PROCESS' THEN 1
-          END)::int AS pending_count,
-          COALESCE(SUM(CASE
-            WHEN type = 'LOAN_TAKEN' AND status IN ('SUCCESS', 'PROCESS') THEN ABS(total_amount)
-            WHEN type = 'LOAN_REPAYMENT' AND status IN ('SUCCESS', 'PROCESS') THEN -ABS(total_amount)
-            ELSE 0
-          END), 0)::numeric AS savings_debt
-        FROM transactions
-      `),
+            db.query(walletSql),
 
             // 12. Market Insights (urutkan berdasarkan margin terbesar)
             db.query(`
