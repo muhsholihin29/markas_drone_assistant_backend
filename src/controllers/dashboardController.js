@@ -14,7 +14,6 @@ const getDashboardData = async (req, res) => {
             avgMarginResult,
             restockAlertsResult,
             slowMovingResult,
-            alertsReadyResult,
             alertsRepairResult,
             businessWalletResult,
             marketInsightsResult
@@ -240,21 +239,6 @@ const getDashboardData = async (req, res) => {
         LIMIT 25
       `),
 
-            // 9. Alert: Stok Ready Terlama (1 Item + Markdown Hint)
-            db.query(`
-        SELECT 
-          d.id, 
-          dm.model_name, 
-          GREATEST(0, (CURRENT_DATE - COALESCE(d.purchase_date, d.created_at::date)))::int as days,
-          COALESCE(d.purchase_price, 0)::float as purchase_price,
-          COALESCE(d.est_sell_price, dm.default_est_sell_price, 0)::float as est_sell_price
-        FROM drones d
-        JOIN drone_models dm ON d.model_id = dm.id
-        WHERE d.status = 'Ready'
-        ORDER BY COALESCE(d.purchase_date, d.created_at::date) ASC
-        LIMIT 1
-      `),
-
             // 10. Repair Bottleneck & Capital Frozen Queue (Prioritized by Cash-Unlock ROI & Model DIO Velocity)
             db.query(`
         WITH model_dio AS (
@@ -477,42 +461,9 @@ const getDashboardData = async (req, res) => {
             const agingDays = parseNum(row.aging_days);
             const buyPrice = parseNum(row.purchase_price);
             const sellPrice = parseNum(row.est_sell_price);
-            const estMargin = Math.max(0, sellPrice - buyPrice);
-
-            let agingTier = 'WATCH';
-            let statusBadge = '3-6 Bln';
-            let recommendedDiscount = 0;
-            let estProfitAfterDiscount = estMargin;
-            let actionHint = '';
-
-            if (agingDays > 365) {
-                agingTier = 'DEAD';
-                statusBadge = '>1 Thn (Mati)';
-                const targetClearPrice = buyPrice > 0 ? Math.round((buyPrice * 0.9) / 50000) * 50000 : sellPrice;
-                recommendedDiscount = Math.max(0, sellPrice - targetClearPrice);
-                estProfitAfterDiscount = Math.max(0, targetClearPrice - buyPrice);
-                actionHint = 'Stok mati >1 thn: likuidasi harga pasar atau pecah jual ketengan (body/baterai/remote)';
-            } else if (agingDays > 180) {
-                agingTier = 'CRITICAL';
-                statusBadge = '6-12 Bln';
-                recommendedDiscount = estMargin > 100000
-                    ? Math.round((estMargin * 0.75) / 50000) * 50000
-                    : 0;
-                estProfitAfterDiscount = Math.max(0, estMargin - recommendedDiscount);
-                actionHint = recommendedDiscount > 0
-                    ? `Jual cepat dekat HPP: turun ${formatIdrCompact(recommendedDiscount)} agar modal aman`
-                    : 'Jual cepat mendekati HPP (BEP) agar modal tidak makin terdepresiasi';
-            } else {
-                agingTier = 'WATCH';
-                statusBadge = '3-6 Bln';
-                recommendedDiscount = estMargin > 200000
-                    ? Math.round((estMargin * 0.30) / 50000) * 50000
-                    : 0;
-                estProfitAfterDiscount = Math.max(0, estMargin - recommendedDiscount);
-                actionHint = recommendedDiscount > 0
-                    ? `Saran diskon tipis ${formatIdrCompact(recommendedDiscount)} (sisa cuan ${formatIdrCompact(estProfitAfterDiscount)})`
-                    : 'Refresh iklan marketplace atau buat paket bundling aksesoris';
-            }
+            const agingTier = agingDays > 365 ? 'DEAD' : agingDays > 180 ? 'CRITICAL' : 'WATCH';
+            const statusBadge = agingDays > 365 ? '>1 Thn' : agingDays > 180 ? '6-12 Bln' : '3-6 Bln';
+            const actionHint = 'Cek margin setelah biaya, kondisi dan peluang kulakan sebelum mengubah harga.';
 
             return {
                 model_name: row.sub_model_name ? `${row.model_name} (${row.sub_model_name})` : row.model_name,
@@ -523,8 +474,8 @@ const getDashboardData = async (req, res) => {
                 sample_drone_id: row.sample_drone_id ? parseNum(row.sample_drone_id) : null,
                 purchase_price: buyPrice,
                 est_sell_price: sellPrice,
-                recommended_discount: recommendedDiscount,
-                est_profit_after_discount: estProfitAfterDiscount,
+                recommended_discount: 0,
+                est_profit_after_discount: sellPrice - buyPrice,
                 action_hint: actionHint
             };
         });
@@ -534,8 +485,8 @@ const getDashboardData = async (req, res) => {
             const agingDays = row.aging_days;
             const tier = agingDays > 365 ? 'DEAD' : agingDays > 180 ? 'CRITICAL' : 'WATCH';
             const guidance = {
-                DEAD: { badge: '>1 Thn (Mati)', hint: 'Cek harga pasar untuk likuidasi atau bundel dengan barang yang kompatibel' },
-                CRITICAL: { badge: '6-12 Bln', hint: 'Evaluasi harga jual mendekati HPP atau tawarkan paket bundling' },
+                DEAD: { badge: '>1 Thn', hint: 'Periksa kondisi dan ketersediaan pengganti sebelum mengubah harga' },
+                CRITICAL: { badge: '6-12 Bln', hint: 'Pertahankan margin dan cek harga pembanding setara' },
                 WATCH: { badge: '3-6 Bln', hint: 'Perbarui iklan dan cantumkan model drone yang kompatibel' }
             }[tier];
 
@@ -553,27 +504,6 @@ const getDashboardData = async (req, res) => {
         });
 
         const alerts = [];
-        if (alertsReadyResult.rows.length > 0) {
-            const r = alertsReadyResult.rows[0];
-            const buyPrice = parseNum(r.purchase_price);
-            const sellPrice = parseNum(r.est_sell_price);
-            const potentialProfit = Math.max(0, sellPrice - buyPrice);
-            const suggestedCut = potentialProfit > 200000
-                ? Math.round((potentialProfit * 0.35) / 50000) * 50000
-                : 0;
-            alerts.push({
-                item_id: parseNum(r.id),
-                item: r.model_name,
-                days: parseNum(r.days),
-                type: 'Ready',
-                purchase_price: buyPrice,
-                est_sell_price: sellPrice,
-                potential_profit: potentialProfit,
-                action_hint: suggestedCut > 0
-                    ? `Saran diskon ${formatIdrCompact(suggestedCut)} (sisa cuan ${formatIdrCompact(potentialProfit - suggestedCut)})`
-                    : 'Evaluasi harga jual atau buat paket bundling'
-            });
-        }
         for (const r of alertsRepairResult.rows.slice(0, 2)) {
             const buyPrice = parseNum(r.purchase_price);
             const sellPrice = parseNum(r.est_sell_price);
@@ -711,8 +641,8 @@ const getDashboardData = async (req, res) => {
                 {
                     card_id: "slow_moving",
                     card_type: "list_aging",
-                    title: "Kesehatan Umur Stok & Likuidasi",
-                    description: "Unit Ready mengendap > 3 bulan (Pantau, Kritis, & Stok Mati)",
+                    title: "Umur Stok dan Margin",
+                    description: "Stok Ready lebih dari 3 bulan berdasarkan umur pembelian",
                     data: slowMovingData,
                     accessory_data: accessoryAgingData
                 }
